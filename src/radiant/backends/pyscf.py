@@ -34,16 +34,30 @@ import numpy as np
 from pyscf import dft, gto, scf
 from pyscf.lib import logger
 
+from radiant.backends import _reject_implicit_solvent
 from radiant.core.state import OrbitalState
 from radiant.core.transport import lowdin, lowdin_pulay
 
 
+def validate_molecular_mf(mean_field):
+    _reject_implicit_solvent(mean_field)
+    if (not isinstance(mean_field, (scf.hf.RHF, scf.uhf.UHF))
+            or isinstance(mean_field, scf.rohf.ROHF) or not isinstance(mean_field.mol, gto.Mole)):
+        raise ValueError("Only molecular RHF/RKS/UHF/UKS are supported")
+    if not mean_field.converged:
+        raise ValueError("Initial SCF must have converged")
+    if mean_field.mol.has_ecp() or mean_field.mol._pseudo:
+        raise ValueError("ECP/pseudopotential forces are not validated")
+    if hasattr(mean_field, "with_df") or getattr(mean_field, "with_x2c", None) is not None:
+        raise ValueError("Use an all-electron, nonrelativistic model with direct integrals")
+    if isinstance(mean_field, dft.rks.KohnShamDFT):
+        if mean_field.do_nlc() or mean_field._numint._xc_type(mean_field.xc) not in ("LDA", "GGA", "HF"):
+            raise ValueError("Only LDA/GGA and their hybrids are validated")
+
+
 class PySCFProvider:
     def __init__(self, mean_field, *, density_convention="complex"):
-        if not isinstance(mean_field, (scf.hf.RHF, scf.uhf.UHF)) or isinstance(mean_field, scf.rohf.ROHF):
-            raise ValueError("Only molecular RHF/RKS/UHF/UKS are supported")
-        if not mean_field.converged:
-            raise ValueError("Initial SCF must have converged")
+        validate_molecular_mf(mean_field)
         if density_convention not in ("complex", "paper_real"):
             raise ValueError("Unknown density convention")
         self.unrestricted = isinstance(mean_field, scf.uhf.UHF)
@@ -52,7 +66,6 @@ class PySCFProvider:
         self.mf = deepcopy(mean_field)
         self.mf._opt = {}  # PySCF serialization clears this lazy direct-SCF cache to None.
         self.density_convention = density_convention
-        self._validate_model()
 
     def __deepcopy__(self, memo):
         result = type(self).__new__(type(self))
@@ -60,15 +73,6 @@ class PySCFProvider:
         result.__dict__ = deepcopy(self.__dict__, memo)
         result.mf._opt = {}
         return result
-
-    def _validate_model(self):
-        if self.mf.mol.has_ecp() or self.mf.mol._pseudo:
-            raise ValueError("ECP/pseudopotential forces are not validated")
-        if hasattr(self.mf, "with_df") or getattr(self.mf, "with_x2c", None) is not None:
-            raise ValueError("Density fitting and relativistic forces are not validated")
-        if isinstance(self.mf, dft.rks.KohnShamDFT):
-            if self.mf.do_nlc() or self.mf._numint._xc_type(self.mf.xc) not in ("LDA", "GGA", "HF"):
-                raise ValueError("Only LDA/GGA and their hybrids are validated")
 
     @property
     def positions(self):

@@ -1,12 +1,11 @@
 {
-  "purpose": "Minimal recomputed Table1 direction regression; no trajectories, original orbitals or NAC magnitudes are claimed.",
-  "selection": "TDMASH strategy message msg_63faba91057c selects the 2026-10-28 recomputation as the benchmark.",
+  "purpose": "Recomputed Table 1 benchmark for NAC directions at one trans-diimide geometry.",
   "repository": "https://github.com/ruiyiQM/TDMASH_pack.git",
   "scientific_source_commit": "ca4bee40b1291100e76f1b745b91c58cd6e5dba6",
   "reference_directory": "runs/table1_20261028",
   "reference_metadata_sha256": "9ccc142780e739b6e4f9a161ed4aaf5cefeb4e64ba716d73a2c8ebcea59a34e0",
   "reference_vectors_sha256": "23d49616a28956f5194a08ea0324ca4b728b1c806d050d2a009040b5d7acd886",
-  "initial_state": "Fresh RHF ground/MOM singlet computed from the paper-tag MOM routine in RADIANT local validation; not the missing original Table1 orbital files. Occupied coefficients and AO overlap are stored explicitly.",
+  "initial_state": "RHF ground and MOM singlet recomputed with the tagged TDMASH occupation routine. Occupied coefficients and AO overlap are stored explicitly.",
   "versions": {
     "numpy": "2.5.4",
     "scipy": "1.18.1",

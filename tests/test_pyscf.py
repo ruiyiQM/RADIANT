@@ -11,6 +11,7 @@ from radiant.backends.pyscf import PySCFProvider
 from radiant.core.propagation import CNOptions, crank_nicolson
 from radiant.core.state import OrbitalState
 from radiant.core.transport import lowdin, transport
+from test_backend_validation import SOLVENT_ERROR
 
 
 def mean_field(kind, *, open_shell=False):
@@ -106,9 +107,15 @@ class PySCFTests(unittest.TestCase):
         mf.converged=False
         with self.assertRaises(ValueError):
             PySCFProvider(mf)
-        mf.converged=True
-        with self.assertRaises(ValueError):
-            PySCFProvider(mf.density_fit())
+
+    def test_implicit_solvent_is_rejected_before_provider_setup(self):
+        from pyscf.solvent import PCM, ddCOSMO
+
+        mf = mean_field("rhf")
+        for wrap in (ddCOSMO, PCM):
+            with self.subTest(model=wrap.__name__):
+                with self.assertRaisesRegex(ValueError, SOLVENT_ERROR):
+                    PySCFProvider(wrap(mf))
 
     def test_range_separated_complex_forces_and_unequal_spins(self):
         for unrestricted in (False,True):

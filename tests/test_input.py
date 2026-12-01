@@ -41,7 +41,7 @@ file = "trajectory.npz"
 
 class InputTests(unittest.TestCase):
     def test_toml_runs_and_writes_only_in_its_output_directory(self):
-        for variant in ("cn_accelerated", "pt_cn"):
+        for variant in ("cn_accelerated", "cn"):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as folder:
                 root=Path(folder)
                 path=root/"input.toml"; path.write_text(INPUT.replace("cn_accelerated", variant))
