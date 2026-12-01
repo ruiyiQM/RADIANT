@@ -119,6 +119,7 @@ def main():
     args = parser.parse_args()
     if args.steps < 0:
         parser.error("steps must be nonnegative")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.mode == "fixed-path":
         run_fixed_path(POSITIONS, VELOCITIES, alpha=args.alpha, dt=args.dt, steps=args.steps, output=args.output)
     else:

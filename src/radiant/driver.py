@@ -119,6 +119,7 @@ class Trajectory:
                     raise
                 event[4:6] = [outcome, kinetic]
                 events.append(tuple(event))
+                event = None
                 if self.hop_tolerance is None or observation.time >= target_time:
                     break
                 start, active = end, self.active_state

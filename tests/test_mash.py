@@ -37,6 +37,7 @@ from scipy.linalg import expm, logm
 from radiant.core.coupling import NACResult, ZeroNACError, select_hop_axis
 from radiant.core.execution import LocalExecution
 from radiant.core.overlap import GaugeFailure, dto_pair, overlap_coupling, pair_overlap
+from radiant.core.propagation import StepFailure
 from radiant.core.state import NuclearState, OrbitalState
 from radiant.driver import Trajectory
 from radiant.methods.mash import MASH, coefficients_to_spin, legacy_to_public_spin, spin_to_coefficients
@@ -220,6 +221,36 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(run.active_state,1-initial if outcome=="accepted" else initial)
             self.assertAlmostEqual(frame["positions"][0,0],(p+.2*force)*.4/2)
 
+    def test_output_error_after_accepted_hop_rolls_back_the_step(self):
+        run = self.hopping_run()
+        before = run.execution.snapshot()
+        nuclei = deepcopy(run.nuclei)
+        coefficients = run.method.coefficients.copy()
+        observation = run.observation
+
+        def fail_save(*args, **kwargs):
+            self.assertEqual([event[4] for event in run.hop_events], ["accepted"])
+            self.assertEqual(len(run.frames), 1)
+            raise OSError("disk full")
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(run, "save", side_effect=fail_save):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                run.step(.4, output=Path(folder) / "trajectory.npz")
+
+        self.assertEqual(run.frames, [])
+        self.assertEqual(run.time, before.time)
+        self.assertIsNone(run.nuclear_dt)
+        self.assertIs(run.observation, observation)
+        assert_allclose(run.nuclei.positions, nuclei.positions, atol=0, rtol=0)
+        assert_allclose(run.nuclei.momenta, nuclei.momenta, atol=0, rtol=0)
+        assert_allclose(run.method.coefficients, coefficients, atol=0, rtol=0)
+        self.assertEqual(run.active_state, 1)
+        self.assertEqual(run.execution.time, before.time)
+        assert_allclose(run.execution.positions, nuclei.positions, atol=0, rtol=0)
+        for state, saved in zip(run.execution.states + run.execution.gauge, before.states + before.gauge):
+            assert_allclose(state.coefficients, saved.coefficients, atol=0, rtol=0)
+        self.assertEqual(run.hop_events, [])
+
     def test_zero_nac_saves_failure_and_rolls_back_spin_nuclei_and_electrons(self):
         for accepted in (0,1):
             run=self.hopping_run()
@@ -379,6 +410,32 @@ class ReversibleHopTests(unittest.TestCase):
         self.assertEqual([event[4] for event in run.hop_events], ["zero_nac"])
         assert_allclose(run.method.spin, [0., 0., -1.], atol=0, rtol=0)
         assert_allclose(run.nuclei.momenta, nuclei.momenta, atol=0, rtol=0)
+
+    def test_segment_failure_after_first_hop_leaves_no_event(self):
+        nuclei = NuclearState([[0, 0, 0]], [[1, 0, 0]], [1.])
+        execution = RotatingExecution(0.)
+        run = Trajectory(execution, nuclei, method=MASH([0., 0., -1.]),
+                         nac=self.axis, hop_tolerance=1e-10)
+        advance = execution.advance
+
+        def fail_after_hop(end, dt, **kwargs):
+            if execution.time > 0.:
+                self.assertEqual(run.active_state, 1)
+                assert_allclose(execution.time, np.pi / 4, atol=1e-10, rtol=0)
+                raise StepFailure("subsequent electronic segment failed")
+            return advance(end, dt, **kwargs)
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(execution, "advance", side_effect=fail_after_hop):
+            output = Path(folder) / "failed.npz"
+            with self.assertRaisesRegex(StepFailure, "subsequent electronic segment failed"):
+                run.run(1, 3., output=output)
+            with np.load(output, allow_pickle=False) as data:
+                self.assertEqual(data["failure_reason"].item(), "StepFailure")
+                self.assertEqual(data["completed_steps"].item(), 0)
+                self.assertEqual(data["hop_events"].size, len(run.hop_events))
+
+        self.assertEqual(execution.snapshot(), (0., 0.))
+        self.assertEqual(run.hop_events, [])
 
 
 if __name__ == "__main__":

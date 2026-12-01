@@ -84,15 +84,16 @@ The ensemble runner uses all 100 samples by default. Use `--start` and
 `--stop` for a zero-based range, or `--nac paper-fd` to select the
 original signed probe. The samples in
 [`initial_conditions/ensemble_ic.npz`](initial_conditions/ensemble_ic.npz)
-come from TDMASH v0.1.1. Geometry and velocity arrays have shape
+are the frozen production initial conditions from TDMASH v0.1.1.
+Geometry and velocity arrays have shape
 `(100, 4, 3)` in atomic units. Spins have shape `(100, 3)` and are
 converted to the convention in which `S_z > 0` denotes the excited state.
-Wigner scripts illustrate the sampling method. Use the archived file for
-reproduction because the production seed and Hessian are unavailable.
+Use the archive directly for reproduction because the production
+Wigner-sampling seed and Hessian are unavailable.
 
 ## Tests
 
-The full suite runs 8 CTest tests covering 65 unittest methods. The core
+The full suite runs 8 CTest tests covering 67 unittest methods. The core
 configuration runs 3 CTest tests covering 16 methods with only NumPy
 and SciPy installed.
 
@@ -103,7 +104,7 @@ and SciPy installed.
 | `backend_validation` | 3 | Lazy imports and the solvent guard |
 | `pyscf` | 17 | Molecular energies and forces, execution and input |
 | `nac` | 9 | Static differences, Table 1, phase locking and MINRES |
-| `mash` | 16 | DTO overlaps, coherence, pi-MASH and reversible multiple hops |
+| `mash` | 18 | DTO overlaps, coherence, pi-MASH and reversible multiple hops |
 | `restart` | 5 | Equivalent continuation and atomic checkpoint writes |
 | `reproduction` | 2 | Frozen checksum and two-step ensemble smoke test |
 
