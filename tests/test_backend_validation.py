@@ -24,7 +24,7 @@ import numpy
 import scipy.linalg
 before = set(sys.modules)
 assert 'PySCFProvider' in dir(radiant)
-for name in ('CNOptions', 'LocalExecution', 'MASH', 'PaperFD', 'Trajectory'):
+for name in ('CNOptions', 'LocalExecution', 'MASH', 'PaperFD', 'Trajectory', 'load_checkpoint', 'save_checkpoint'):
     getattr(radiant, name)
 roots = {name.split('.')[0] for name in sys.modules.keys() - before} - (allowed | {'numpy', 'scipy'})
 assert not roots, sorted(roots)

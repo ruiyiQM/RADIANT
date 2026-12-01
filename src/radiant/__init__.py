@@ -17,6 +17,8 @@ _EXPORTS = {
     "cayley_frequency": ".numerics",
     "follow_path": ".driver",
     "inverse_cayley_frequency": ".numerics",
+    "load_checkpoint": ".restart",
+    "save_checkpoint": ".restart",
     "select_hop_axis": ".core.coupling",
 }
 __all__ = [*_EXPORTS, "__version__"]

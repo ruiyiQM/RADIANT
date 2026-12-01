@@ -52,6 +52,7 @@ class FDTests(unittest.TestCase):
         self.assertEqual(execution.time,0.)
         nuclei=NuclearState(mol.atom_coords(),np.zeros((2,3)),[7294.,1836.])
         run=Trajectory(execution,nuclei,method=MASH([0.,0.,1.]))
+        self.assertIsInstance(run.nac, ZVectorNAC)
         run.run(3,.05,n_substeps=2)
         assert_allclose([f["time"] for f in run.frames],np.arange(1,4)*.05,atol=0,rtol=0)
         self.assertTrue(np.isfinite(run.frames[-1]["total_energy"]))
@@ -164,3 +165,28 @@ class ZVectorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, SOLVENT_ERROR):
                 ZVectorNAC().compute(execution)
             provider.mf = mf
+
+    def test_split_step_computes_analytic_nac_at_the_crossing_geometry(self):
+        execution = self.pair("lda")
+        momentum = np.zeros_like(execution.positions)
+        momentum[1, 2] = 5.
+        nuclei = NuclearState(execution.positions, momentum, [10., 10.])
+        spin = [np.sqrt(1 - .01**2), 0., .01]
+        run = Trajectory(execution, nuclei, method=MASH(spin), hop_tolerance=1e-8)
+        calls = []
+        analytic = run.nac.compute
+
+        def at_crossing(endpoint):
+            calls.append((endpoint.time, endpoint.positions, run.method.spin[2]))
+            return analytic(endpoint)
+
+        with patch.object(run.nac, "compute", at_crossing):
+            run.step(.2)
+        self.assertEqual(len(calls), 1)
+        time, positions, sz = calls[0]
+        self.assertTrue(0. < time < .2)
+        self.assertTrue(-1e-8 < sz < 0.)
+        self.assertGreater(positions[1, 2], nuclei.positions[1, 2])
+        self.assertLess(positions[1, 2], run.nuclei.positions[1, 2])
+        self.assertEqual(run.hop_events[0][1:5], (time, 1, 0, "accepted"))
+        self.assertEqual(run.time, .2)

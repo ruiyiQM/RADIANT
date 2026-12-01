@@ -321,9 +321,11 @@ class ZVectorNAC:
         preconditioner = LinearOperator(shape, matvec=lambda x: diagonal * x, dtype=float)
         solved = []
         for target in targets:
-            z, status = minres(operator, pack(target), M=preconditioner, rtol=self.tolerance,
+            rhs = pack(target)
+            z, status = minres(operator, rhs, M=preconditioner, rtol=self.tolerance,
                                maxiter=self.max_iterations)
-            if status:
+            residual = np.linalg.norm(operator @ z - rhs, ord=np.inf)
+            if status or not np.isfinite(residual) or residual > 10 * self.tolerance * max(1., np.max(abs(rhs))):
                 raise RuntimeError("Z-vector MINRES did not converge")
             solved.append(unpack(z))
         return np.stack(solved)
@@ -335,6 +337,6 @@ class ZVectorNAC:
         phase = .5 * np.arctan2(2 * np.sum(raw.real * raw.imag), np.sum(raw.real**2 - raw.imag**2))
         direction = (np.exp(-1j * phase) * raw).real
         norm = float(np.linalg.norm(direction))
-        if norm <= 64 * np.finfo(float).eps:
+        if not np.isfinite(norm) or norm <= 64 * np.finfo(float).eps:
             raise ZeroNACError("The Z-vector NAC is zero")
         return NACResult(raw, direction / norm, norm)
