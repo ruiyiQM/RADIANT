@@ -93,7 +93,7 @@ Wigner-sampling seed and Hessian are unavailable.
 
 ## Tests
 
-The full suite runs 8 CTest tests covering 67 unittest methods. The core
+The full suite runs 8 CTest tests covering 69 unittest methods. The core
 configuration runs 3 CTest tests covering 16 methods with only NumPy
 and SciPy installed.
 
@@ -103,7 +103,7 @@ and SciPy installed.
 | `propagation` | 8 | Algorithm 1, moving-basis transport and convergence |
 | `backend_validation` | 3 | Lazy imports and the solvent guard |
 | `pyscf` | 17 | Molecular energies and forces, execution and input |
-| `nac` | 9 | Static differences, Table 1, phase locking and MINRES |
+| `nac` | 11 | Static differences, Table 1, drift cancellation, phase locking and MINRES |
 | `mash` | 18 | DTO overlaps, coherence, pi-MASH and reversible multiple hops |
 | `restart` | 5 | Equivalent continuation and atomic checkpoint writes |
 | `reproduction` | 2 | Frozen checksum and two-step ensemble smoke test |

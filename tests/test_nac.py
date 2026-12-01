@@ -1,6 +1,7 @@
 """Molecular analytic and signed-probe nonadiabatic couplings."""
 
 import json
+from itertools import product
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -78,6 +79,41 @@ class FDTests(unittest.TestCase):
         with self.assertRaises(ZeroNACError):
             PaperFD().compute(run)
         self.assertEqual(run.time, 2.)
+
+    def test_drift_subtraction_rejects_overlap_scaling_noise(self):
+        run = LocalExecution([ToyProvider(0), ToyProvider(1)], alphas=[80., 40.], time=2.)
+        eps = np.finfo(float).eps
+        for scale in (1. - 2 * eps, 1., 1. + 2 * eps, .99992):
+            def scaled_overlap(left, right):
+                overlap = pair_overlap(left.gauge, right.gauge, np.eye(2))
+                if not np.array_equal(left.providers[0].positions, right.providers[0].positions):
+                    # Positive scaling leaves the polar factor unchanged.
+                    overlap *= scale
+                return overlap
+
+            with self.subTest(scale=scale), patch.object(run, "overlap", side_effect=scaled_overlap):
+                with self.assertRaises(ZeroNACError):
+                    PaperFD().compute(run)
+            self.assertEqual(run.time, 2.)
+
+    def test_drift_subtraction_retains_small_physical_couplings(self):
+        run = LocalExecution([ToyProvider(0), ToyProvider(1)])
+        for displacement, coupling, phase in product((.01, .001), (1e-10, 1e-9, 1e-8), (1., 1j)):
+            def rotating_overlap(left, right):
+                dx = right.providers[0].positions[0, 0] - left.providers[0].positions[0, 0]
+                # The signed-time rotation is common drift. The x slope is the NAC.
+                angle = .125 * (right.time - left.time) + coupling * dx
+                c, s = np.cos(angle), np.sin(angle)
+                return np.array([[c, phase * s], [-np.conj(phase) * s, c]])
+
+            with (
+                self.subTest(displacement=displacement, coupling=coupling, phase=phase),
+                patch.object(run, "overlap", side_effect=rotating_overlap),
+            ):
+                result = PaperFD(displacement=displacement).compute(run)
+                assert_allclose(result.raw, [[phase * coupling, 0., 0.]], atol=5e-13, rtol=.01)
+                assert_allclose(abs(result.real_direction), [[1., 0., 0.]], atol=1e-12, rtol=0)
+                assert_allclose(result.real_norm, coupling, atol=5e-13, rtol=.01)
 
     def test_zero_axis_and_failed_branch_restore_all_states(self):
         run=LocalExecution([ToyProvider(0,rate=0.),ToyProvider(1,rate=0.)])

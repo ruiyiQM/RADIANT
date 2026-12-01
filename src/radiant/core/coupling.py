@@ -73,8 +73,9 @@ class PaperFD:
     The normalized real component reproduces the paper approximation.
     The full complex probe is kept for coherence rescaling.
     By default an undisplaced signed probe removes the intrinsic electronic
-    drift, which is common to every coordinate. Use subtract_drift=False
-    for the original signed probe.
+    drift, which is common to every coordinate. Couplings below the
+    subtraction's numerical resolution have no usable axis. Use
+    subtract_drift=False for the original signed probe.
     """
 
     def __init__(self, *, displacement=.01, dt=4., alpha=1., steps=1,
@@ -88,6 +89,8 @@ class PaperFD:
     def compute(self, execution):
         central = execution.snapshot()
         positions = execution.positions
+        interval = 2 * self.displacement
+        zero_tolerance = 64 * np.finfo(float).eps
 
         def branch_coupling(offset):
             endpoints = []
@@ -97,7 +100,7 @@ class PaperFD:
                     alphas=(self.alpha, self.alpha), options=self.options,
                     gauge_reference=central, forces=False)
                 endpoints.append(execution.snapshot())
-            _, _, coupling = overlap_coupling(execution.overlap(*endpoints), 2 * self.displacement)
+            _, _, coupling = overlap_coupling(execution.overlap(*endpoints), interval)
             return coupling[0, 1]
 
         raw = np.zeros_like(positions, dtype=complex)
@@ -107,13 +110,21 @@ class PaperFD:
                 offset[index] = self.displacement
                 raw[index] = branch_coupling(offset)
             if self.subtract_drift:
-                raw -= branch_coupling(np.zeros_like(positions))
+                drift = branch_coupling(np.zeros_like(positions))
+                # Each coordinate carries log roundoff divided by the interval
+                # and the same error from the undisplaced probe.
+                scale = max(1., np.linalg.norm(raw),
+                            np.sqrt(raw.size) * max(abs(drift), 1. / interval))
+                zero_tolerance *= scale
+                raw -= drift
         finally:
             execution.restore(central)
         norm = float(np.linalg.norm(raw.real))
         if not np.isfinite(raw).all():
             raise ZeroNACError("The paper FD NAC is non-finite")
-        if norm <= 64 * np.finfo(float).eps:
+        if self.subtract_drift and np.linalg.norm(raw) <= zero_tolerance:
+            raise ZeroNACError("The drift-corrected FD NAC is zero within numerical precision")
+        if norm <= zero_tolerance:
             direction = select_hop_axis(raw, direction_mode="principal_axis")
             return NACResult(raw, direction, float(abs(np.sum(raw * direction))))
         return NACResult(raw, raw.real / norm, norm)
