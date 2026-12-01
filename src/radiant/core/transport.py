@@ -9,6 +9,12 @@ from .state import OrbitalState
 
 def lowdin(overlap):
     """Return S**(-1/2) and S**(1/2), rejecting rank loss."""
+    inverse, half, _, _ = lowdin_decomposition(overlap)
+    return inverse, half
+
+
+def lowdin_decomposition(overlap):
+    """Return the two metric factors and the eigensystem used to form them."""
     s = np.asarray(overlap)
     if (s.ndim != 2 or s.shape[0] != s.shape[1] or not np.isfinite(s).all()
             or not np.allclose(s, s.conj().T, rtol=0, atol=1e-12)):
@@ -16,8 +22,9 @@ def lowdin(overlap):
     values, vectors = np.linalg.eigh(s)
     if np.min(values) <= 1e-15:
         raise ValueError("AO overlap is not positive definite; truncation is unsupported")
-    return ((vectors / np.sqrt(values)) @ vectors.conj().T,
-            (vectors * np.sqrt(values)) @ vectors.conj().T)
+    root = np.sqrt(values)
+    return ((vectors / root) @ vectors.conj().T,
+            (vectors * root) @ vectors.conj().T, values, vectors)
 
 
 def transport(state, overlap_left, overlap_right):

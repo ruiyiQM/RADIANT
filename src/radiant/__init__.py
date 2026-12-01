@@ -13,9 +13,11 @@ _EXPORTS = {
     "PaperFD": ".core.coupling",
     "PySCFProvider": ".backends.pyscf",
     "Trajectory": ".driver",
+    "ZVectorNAC": ".backends.pyscf_nac",
     "cayley_frequency": ".numerics",
     "follow_path": ".driver",
     "inverse_cayley_frequency": ".numerics",
+    "select_hop_axis": ".core.coupling",
 }
 __all__ = [*_EXPORTS, "__version__"]
 

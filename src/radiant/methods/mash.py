@@ -29,6 +29,7 @@ conversion back to coefficients after the paper pi-MASH frustrated flip.
 
 import numpy as np
 
+from radiant.core.coupling import select_hop_axis
 from radiant.core.overlap import overlap_coupling
 
 
@@ -66,8 +67,11 @@ def legacy_to_public_spin(spin, *, legacy_state_order):
 
 
 class MASH:
-    def __init__(self, initial_spin):
+    def __init__(self, initial_spin, *, direction_mode="coherence"):
+        if direction_mode not in ("coherence", "principal_axis"):
+            raise ValueError("direction_mode must be 'coherence' or 'principal_axis'")
         self.coefficients = spin_to_coefficients(initial_spin)
+        self.direction_mode = direction_mode
 
     @property
     def spin(self):
@@ -90,12 +94,7 @@ class MASH:
         self.coefficients = candidate
 
     def resolve_hop(self, momentum, direction, energies, masses, *, initial_state):
-        """Paper real-axis rescaling; returns momentum, outcome and parallel KE.
-
-        shortcut: only the paper real-axis direction is established, derive and
-        review the general complex momentum direction before extending it.
-        """
-        from radiant.core.coupling import ZeroNACError
+        """Rescale along the mass-weighted NAC axis and return parallel KE."""
         momentum, direction = np.asarray(momentum), np.asarray(direction)
         masses, energies = np.asarray(masses), np.asarray(energies)
         if (momentum.shape != (len(masses), 3) or direction.shape != momentum.shape
@@ -103,12 +102,11 @@ class MASH:
                 or not all(np.isfinite(a).all() for a in (momentum, direction, masses, energies))
                 or initial_state not in (0, 1) or self.active_state == initial_state):
             raise ValueError("Invalid MASH hop proposal")
-        weighted = momentum / np.sqrt(masses[:, None])
-        axis = direction.real / np.sqrt(masses[:, None])
-        norm = np.linalg.norm(axis)
-        if norm <= 64 * np.finfo(float).eps:
-            raise ZeroNACError("The paper real NAC axis is undefined")
-        axis /= norm
+        root_mass = np.sqrt(masses[:, None])
+        weighted = momentum / root_mass
+        c0, c1 = self.coefficients
+        axis = select_hop_axis(direction / root_mass, c_initial=c0, c_target=c1,
+                               direction_mode=self.direction_mode)
         parallel = np.sum(weighted * axis)
         kinetic = .5 * parallel**2
         gap = energies[1 - initial_state] - energies[initial_state]
@@ -117,5 +115,5 @@ class MASH:
             return momentum.copy(), "frustrated", kinetic
         sign = parallel if parallel != 0 else axis.flat[np.argmax(np.abs(axis))]
         parallel_new = np.copysign(np.sqrt(max(parallel**2 - 2 * gap, 0.)), sign)
-        return ((weighted + (parallel_new - parallel) * axis) * np.sqrt(masses[:, None]),
+        return ((weighted + (parallel_new - parallel) * axis) * root_mass,
                 "accepted", kinetic)

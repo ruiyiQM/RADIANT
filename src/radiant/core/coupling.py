@@ -20,7 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""The paper signed, common-central-gauge FD probe (steps=1 only)."""
+"""Two-state nonadiabatic couplings and real momentum-rescaling axes."""
 
 from dataclasses import dataclass
 
@@ -31,7 +31,33 @@ from .propagation import CNOptions
 
 
 class ZeroNACError(ValueError):
-    """The reproduction NAC has no real momentum-rescaling direction."""
+    """The NAC has no real momentum-rescaling direction."""
+
+
+def select_hop_axis(coupling, *, c_initial=None, c_target=None, direction_mode="coherence"):
+    """Return the unit axis for a mass-weighted NAC d_initial,target.
+
+    The coherence projection is proportional to Re[d01 (Sx - i Sy)] for
+    the ordered pair (0, 1). At a coherence node use the leading right
+    singular vector of the real and imaginary NAC components.
+    """
+    if direction_mode not in ("coherence", "principal_axis"):
+        raise ValueError("direction_mode must be 'coherence' or 'principal_axis'")
+    raw = np.asarray(coupling)
+    if raw.size == 0 or not np.isfinite(raw).all():
+        raise ZeroNACError("The NAC must be finite and nonempty")
+    coherence = 0j if c_initial is None or c_target is None else np.conj(c_initial) * c_target
+    if direction_mode == "coherence" and coherence != 0:
+        projected = ((coherence / abs(coherence)) * raw).real
+        norm = np.linalg.norm(projected)
+        if norm == 0:
+            raise ZeroNACError("The NAC projected onto the electronic coherence is zero")
+        return projected / norm
+
+    _, singular, vh = np.linalg.svd([raw.real.ravel(), raw.imag.ravel()], full_matrices=False)
+    if singular[0] <= 64 * np.finfo(float).eps:
+        raise ZeroNACError("The NAC real axis is undefined")
+    return vh[0].reshape(raw.shape)
 
 
 @dataclass(frozen=True)
@@ -44,39 +70,50 @@ class NACResult:
 class PaperFD:
     """Independent probe alpha/dt/tolerance; branch times never reach the driver.
 
-    The normalized real axis reproduces the paper approximation, not a
-    calibrated general complex NAC magnitude. The full complex probe is kept.
+    The normalized real component reproduces the paper approximation.
+    The full complex probe is kept for coherence rescaling.
+    By default an undisplaced signed probe removes the intrinsic electronic
+    drift, which is common to every coordinate. Use subtract_drift=False
+    for the original signed probe.
     """
 
     def __init__(self, *, displacement=.01, dt=4., alpha=1., steps=1,
-                 options=CNOptions("cn_accelerated", 1e-6, 80)):
+                 options=CNOptions("cn_accelerated", 1e-6, 80), subtract_drift=True):
         if (not np.isfinite([displacement, dt, alpha]).all()
-                or min(displacement, dt, alpha) <= 0 or steps != 1):
+                or min(displacement, dt, alpha) <= 0 or steps != 1 or type(subtract_drift) is not bool):
             raise ValueError("Paper FD requires positive parameters and steps=1")
         self.displacement, self.dt, self.alpha = displacement, dt, alpha
-        self.options = options
+        self.options, self.subtract_drift = options, subtract_drift
 
     def compute(self, execution):
         central = execution.snapshot()
         positions = execution.positions
+
+        def branch_coupling(offset):
+            endpoints = []
+            for sign in (-1, 1):
+                execution.restore(central)
+                execution.advance(positions + sign * offset, sign * self.dt,
+                    alphas=(self.alpha, self.alpha), options=self.options,
+                    gauge_reference=central, forces=False)
+                endpoints.append(execution.snapshot())
+            _, _, coupling = overlap_coupling(execution.overlap(*endpoints), 2 * self.displacement)
+            return coupling[0, 1]
+
         raw = np.zeros_like(positions, dtype=complex)
         try:
-            for atom in range(len(positions)):
-                for axis in range(3):
-                    endpoints = []
-                    for sign in (-1, 1):
-                        execution.restore(central)
-                        end = positions.copy()
-                        end[atom, axis] += sign * self.displacement
-                        execution.advance(end, sign * self.dt,
-                            alphas=(self.alpha, self.alpha), options=self.options,
-                            gauge_reference=central, forces=False)
-                        endpoints.append(execution.snapshot())
-                    _, _, coupling = overlap_coupling(execution.overlap(*endpoints), 2*self.displacement)
-                    raw[atom, axis] = coupling[0, 1]
+            for index in np.ndindex(positions.shape):
+                offset = np.zeros_like(positions)
+                offset[index] = self.displacement
+                raw[index] = branch_coupling(offset)
+            if self.subtract_drift:
+                raw -= branch_coupling(np.zeros_like(positions))
         finally:
             execution.restore(central)
         norm = float(np.linalg.norm(raw.real))
-        if not np.isfinite(norm) or norm <= 64 * np.finfo(float).eps:
-            raise ZeroNACError("The paper real FD NAC is zero; its direction is undefined")
+        if not np.isfinite(raw).all():
+            raise ZeroNACError("The paper FD NAC is non-finite")
+        if norm <= 64 * np.finfo(float).eps:
+            direction = select_hop_axis(raw, direction_mode="principal_axis")
+            return NACResult(raw, direction, float(abs(np.sum(raw * direction))))
         return NACResult(raw, raw.real / norm, norm)

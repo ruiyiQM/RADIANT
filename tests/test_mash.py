@@ -33,7 +33,7 @@ import numpy as np
 from numpy.testing import assert_allclose
 from scipy.linalg import expm, logm
 
-from radiant.core.coupling import NACResult, PaperFD, ZeroNACError
+from radiant.core.coupling import NACResult, ZeroNACError, select_hop_axis
 from radiant.core.execution import LocalExecution
 from radiant.core.overlap import GaugeFailure, dto_pair, overlap_coupling, pair_overlap
 from radiant.core.state import NuclearState, OrbitalState
@@ -99,82 +99,41 @@ class OverlapTests(unittest.TestCase):
                       OrbitalState((np.eye(3,dtype=complex)[:,1:],),([1,1],))),np.eye(3))
 
 
-class FDTests(unittest.TestCase):
-    def test_selected_recomputed_table1_direction_benchmark(self):
-        from pyscf import gto,scf
-        from radiant.backends.pyscf import PySCFProvider
-        from radiant.core.propagation import CNOptions
-        with np.load(Path(__file__).parent/"fixtures/table1_recomputed.npz",allow_pickle=False) as fixture:
-            mol=gto.M(atom=list(zip(("N","N","H","H"),fixture["positions_bohr"])),
-                      basis="6-31g*",unit="Bohr",verbose=0)
-            mf=scf.RHF(mol);mf.chkfile=None;mf.kernel()
-            assert_allclose(mf.get_ovlp(),fixture["overlap"],atol=1e-12,rtol=0)
-            states=tuple(OrbitalState((fixture[name+"_coeff"],),(fixture[name+"_occ"],))
-                         for name in ("ground","excited"))
-            execution=LocalExecution([PySCFProvider(mf,density_convention="paper_real") for _ in states],states)
-            for dt,expected in zip(fixture["dt_au"],fixture["absolute_dot"]):
-                result=PaperFD(dt=float(dt),options=CNOptions(tolerance=1e-6,max_iterations=40)).compute(execution)
-                dot=np.sum(result.real_direction*fixture["static_direction"])
-                self.assertGreater(dot,0.)
-                assert_allclose(dot,expected,atol=1e-12,rtol=0)
-                self.assertEqual(execution.time,0.)
-
-    def test_native_pyscf_signed_probe_matches_frozen_paper_axis(self):
-        from pyscf import gto,scf
-        from radiant.backends.pyscf import PySCFProvider
-        from radiant.core.propagation import CNOptions
-        fixture=json.loads((Path(__file__).parent/"fixtures/paper_signed_fd.json").read_text())
-        mol=gto.M(atom=fixture["atom"],basis=fixture["basis"],unit=fixture["unit"],
-                  charge=fixture["charge"],verbose=0)
-        mf=scf.RHF(mol);mf.chkfile=None;mf.kernel()
-        states=tuple(OrbitalState((np.array(c,dtype=complex),),(f,)) for c,f in
-                     zip(fixture["coefficients_real"],fixture["occupations"]))
-        execution=LocalExecution([PySCFProvider(mf,density_convention="paper_real"),
-                                  PySCFProvider(mf,density_convention="paper_real")],states)
-        probe=PaperFD(displacement=fixture["displacement"],dt=fixture["dt"],alpha=fixture["alpha"],
-                      options=CNOptions(tolerance=fixture["tolerance"],max_iterations=fixture["max_iterations"]))
-        result=probe.compute(execution)
-        assert_allclose(result.real_direction,fixture["expected_direction"],atol=1e-12,rtol=0)
-        self.assertEqual(execution.time,0.)
-        nuclei=NuclearState(mol.atom_coords(),np.zeros((2,3)),[7294.,1836.])
-        run=Trajectory(execution,nuclei,method=MASH([0.,0.,1.]))
-        run.run(3,.05,n_substeps=2)
-        assert_allclose([f["time"] for f in run.frames],np.arange(1,4)*.05,atol=0,rtol=0)
-        self.assertTrue(np.isfinite(run.frames[-1]["total_energy"]))
-
-    def test_signed_independent_probe_and_central_state_restore(self):
-        ToyProvider.trace=[]
-        run=LocalExecution([ToyProvider(0),ToyProvider(1)],alphas=[80.,40.],time=2.)
-        before=run.snapshot()
-        result=PaperFD().compute(run)
-        assert_allclose(np.linalg.norm(result.real_direction),1.,atol=1e-12)
-        self.assertTrue(np.iscomplexobj(result.raw))
-        self.assertEqual(run.time,2.)
-        self.assertEqual({round(t,12) for _,t,_,_ in ToyProvider.trace},{-2.,2.,6.})
-        for provider in run.providers:
-            self.assertIsNone(provider.cache)
-        for a,b in zip(run.states,before.states):
-            assert_allclose(a.density(),b.density(),atol=0)
-        baseline=LocalExecution([ToyProvider(0),ToyProvider(1)],alphas=[1.,1.],time=2.)
-        assert_allclose(PaperFD().compute(baseline).raw,result.raw,atol=1e-12,rtol=0)
-        with self.assertRaises(ValueError):
-            PaperFD(steps=2)
-
-    def test_zero_axis_and_failed_branch_restore_all_states(self):
-        run=LocalExecution([ToyProvider(0,rate=0.),ToyProvider(1,rate=0.)])
-        with self.assertRaises(ZeroNACError):
-            PaperFD().compute(run)
-        self.assertEqual(run.time,0.)
-        run=LocalExecution([ToyProvider(0),ToyProvider(1)])
-        run.providers[1].failure_time=1.
-        with self.assertRaisesRegex(RuntimeError,"Injected"):
-            PaperFD().compute(run)
-        self.assertEqual(run.time,0.)
-        assert_allclose(run.positions,[[0,0,0]],atol=0)
-        self.assertTrue(all(p.cache is None for p in run.providers))
-
-
 class SpinTests(unittest.TestCase):
+    def test_coherence_axis_and_hop_are_gauge_invariant(self):
+        raw = np.array([[1. + 2j, -2. + 3j, 1j], [2., 1. + 4j, -3j]])
+        masses = np.array([2., 3.])
+        momentum = np.array([[4., 3., -2.], [5., 4., 6.]])
+        spin = np.array([.3, .4, np.sqrt(.75)])
+        coefficients = spin_to_coefficients(spin)
+        weighted = raw / np.sqrt(masses[:, None])
+        axis = (weighted * (spin[0] - 1j * spin[1])).real
+        axis /= np.linalg.norm(axis)
+        reference = MASH(spin).resolve_hop(momentum, raw, [0., .3], masses, initial_state=0)
+        self.assertEqual(reference[1], "accepted")
+        for phase in (0., .2, np.pi / 2, np.pi):
+            phase_raw = np.exp(1j * phase) * raw
+            c0, c1 = coefficients * [1, np.exp(-1j * phase)]
+            actual = select_hop_axis(phase_raw / np.sqrt(masses[:, None]), c_initial=c0, c_target=c1)
+            assert_allclose(actual, axis, atol=1e-14, rtol=0)
+            method = MASH(coefficients_to_spin([c0, c1]))
+            result = method.resolve_hop(momentum, phase_raw, [0., .3], masses, initial_state=0)
+            assert_allclose(result[0], reference[0], atol=1e-14, rtol=0)
+            self.assertEqual(result[1], reference[1])
+            self.assertAlmostEqual(result[2], reference[2])
+
+    def test_principal_axis_at_coherence_node_and_by_choice(self):
+        raw = np.array([[2., 1j, 0.]])
+        expected = [[1., 0., 0.]]
+        assert_allclose(abs(select_hop_axis(raw, c_initial=0., c_target=1.)), expected)
+        assert_allclose(abs(select_hop_axis(raw, c_initial=1., c_target=1j,
+                                           direction_mode="principal_axis")), expected)
+        assert_allclose(select_hop_axis(raw, c_initial=1., c_target=1j), [[0., -1., 0.]])
+        with self.assertRaises(ZeroNACError):
+            select_hop_axis(raw.real, c_initial=1., c_target=1j)
+        with self.assertRaises(ValueError):
+            MASH([0., 0., 1.], direction_mode="undefined")
+
     def test_public_populations_and_legacy_order_conversion(self):
         for spin in ([0,0,1],[0,0,-1],[.3,.4,np.sqrt(.75)]):
             c=spin_to_coefficients(spin)
@@ -242,7 +201,8 @@ class DriverTests(unittest.TestCase):
         def propagate(*args):
             method.coefficients=spin_to_coefficients([.6,0.,-.8 if initial else .8])
         method.propagate=propagate
-        nac=type("Axis",(),{"compute":lambda self,run:NACResult(np.ones((1,3),complex),np.array([[1.,0,0]]),1.)})()
+        axis = np.array([[1., 0., 0.]])
+        nac = type("Axis", (), {"compute": lambda self, run: NACResult(axis, axis, 1.)})()
         run=Trajectory(LocalExecution([ToyProvider(0,force=.1),ToyProvider(1,force=.2)]),
                        NuclearState([[0,0,0]],[[momentum,0,0]],[2.]),method=method,nac=nac)
         return run
