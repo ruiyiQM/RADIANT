@@ -10,6 +10,8 @@ venv/
 
 # Simulation output
 *.npz
+!/examples/data/table1_recomputed.npz
+!/initial_conditions/ensemble_ic.npz
 *.chk
 *.out
 *.log

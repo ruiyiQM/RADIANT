@@ -19,7 +19,8 @@ from toy_provider import ToyProvider
 
 class FDTests(unittest.TestCase):
     def test_selected_recomputed_table1_direction_benchmark(self):
-        with np.load(Path(__file__).parent/"fixtures/table1_recomputed.npz",allow_pickle=False) as fixture:
+        path = Path(__file__).resolve().parents[1] / "examples" / "data" / "table1_recomputed.npz"
+        with np.load(path, allow_pickle=False) as fixture:
             mol=gto.M(atom=list(zip(("N","N","H","H"),fixture["positions_bohr"])),
                       basis="6-31g*",unit="Bohr",verbose=0)
             mf=scf.RHF(mol);mf.chkfile=None;mf.kernel()

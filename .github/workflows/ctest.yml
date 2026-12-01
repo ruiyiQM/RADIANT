@@ -1,12 +1,45 @@
 name: CTest
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
 
+env:
+  OMP_NUM_THREADS: '1'
+  OPENBLAS_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  VECLIB_MAXIMUM_THREADS: '1'
+
 jobs:
-  ctest:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install numerical dependencies
+        run: python -m pip install numpy scipy
+      - name: Verify the core environment
+        run: python -c "from importlib.util import find_spec; assert find_spec('pyscf') is None"
+      - name: Run core CTest
+        run: |
+          cmake -S . -B build -DRADIANT_TEST_PYSCF=OFF -DPython3_EXECUTABLE="$(command -v python)"
+          ctest --test-dir build --output-on-failure --no-tests=error -j1
+      - name: Build and install the wheel
+        run: |
+          python -m pip install --no-deps .
+          python -m pip check
+          cd "$RUNNER_TEMP"
+          python -c "import radiant; from radiant import CNOptions; assert CNOptions().variant == 'cn_accelerated'"
+
+  molecular:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -14,9 +47,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - name: Install test dependencies
-        run: python -m pip install numpy scipy "pyscf>=2.12"
+      - name: Install the package in editable mode
+        run: python -m pip install -e '.[pyscf]' 'pyscf==2.15.0'
       - name: Configure tests
         run: cmake -S . -B build -DPython3_EXECUTABLE="$(command -v python)"
       - name: Run CTest
-        run: ctest --test-dir build --output-on-failure --no-tests=error
+        run: ctest --test-dir build --output-on-failure --no-tests=error -j1
