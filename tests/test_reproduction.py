@@ -87,3 +87,54 @@ class ReproductionTests(unittest.TestCase):
             self.assertEqual(report["paired_outcomes"], {"completed/completed": 1})
             self.assertEqual(report["oracle_outcomes"], {f"{name}/converged": 1
                                                         for name in ("cold", "warm", "rt_density")})
+
+    def test_imine_inputs_and_first_step(self):
+        cases = [
+            ("ch2nh", 100, 5, "900ac20685d8d1552f76a3abb2ecbf88bf1f1a5eabcc60c539d5b59658d52fcd"),
+            ("ch2nh2p", 10, 6, "1e83eea0b5ef69a59dffbe1ce271f36262323d45d626a2c6266b237ce16712ef"),
+        ]
+        examples = ROOT / "examples"
+        for system, count, atoms, checksum in cases:
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as folder:
+                archive = ROOT / "initial_conditions" / f"wigner_{system}_{count}.npz"
+                self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), checksum)
+                with np.load(archive, allow_pickle=False) as data:
+                    self.assertEqual(data["coords"].shape, (count, atoms, 3))
+                    self.assertEqual(data["vel"].shape, data["coords"].shape)
+                    self.assertTrue(all(np.isfinite(a).all() for a in data.values() if a.dtype.kind != "U"))
+                    if system == "ch2nh":
+                        self.assertTrue(np.all(data["spin"][:, 2] > 0))
+                        assert_allclose(np.linalg.norm(data["spin"], axis=1), 1., atol=1e-12, rtol=0)
+                    else:
+                        self.assertEqual(np.count_nonzero(data["ref_mo_occ"] == 1), 2)
+                subprocess.run([sys.executable, str(examples / "run_imines.py"), system,
+                                "--steps", "1", "--stop", "1", "--output", folder], cwd=folder, check=True)
+                subprocess.run([sys.executable, str(examples / "analyze_imines.py"), folder,
+                                "--csv", "curve.csv"], cwd=folder, check=True)
+                curve = np.loadtxt(Path(folder) / "curve.csv", delimiter=",", skiprows=1)
+                self.assertTrue(np.isfinite(curve).all())
+                assert_allclose(curve[:, 0], [0., .4 * .024188843265857], rtol=1e-10)
+                if system == "ch2nh":
+                    assert_allclose(curve[:, 2:], [[1., 0.], [1., 0.]])
+                else:
+                    # Initial vertical excitation in eV, Supplementary Table S2.
+                    self.assertAlmostEqual(curve[0, 1] * 27.211386245988, 7.525, delta=.0005)
+
+    def test_imine_analysis_uses_survivors_and_initial_dihedral(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            settings = dict(system="ch2nh", alpha=20., dt=.4, steps=1, frustrated_hop="spin_flip")
+            positions = np.array([[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
+                                   [0., -1., 0.], [1., 1., 0.]]] * 2)
+            for index in range(2):
+                positions[1, 4, 1] = (-1.)**index
+                np.savez(path / f"trajectory_{index + 1:03d}.npz", **settings, index=index, completed=True,
+                         time=[0., .4], total_energy=[1., 1.], ground_energy=0., energies=[[0., 1.]] * 2,
+                         positions=positions, spin=[[0., 0., 1.], [0., 0., (-1.)**index]])
+            np.savez(path / "trajectory_003.npz", **settings, index=2, completed=False)
+            result = subprocess.run([sys.executable, str(ROOT / "examples" / "analyze_imines.py"),
+                                     folder, "--csv", "curve.csv"], cwd=folder, check=True,
+                                    capture_output=True, text=True)
+            self.assertIn("completed=2/3", result.stdout)
+            curve = np.loadtxt(path / "curve.csv", delimiter=",", skiprows=1)
+            assert_allclose(curve[:, 2:], [[1., 0.], [.5, .5]])

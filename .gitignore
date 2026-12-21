@@ -13,6 +13,8 @@ venv/
 !/examples/data/table1_recomputed.npz
 !/initial_conditions/ensemble_ic.npz
 !/initial_conditions/wigner_pbe_100.npz
+!/initial_conditions/wigner_ch2nh_100.npz
+!/initial_conditions/wigner_ch2nh2p_10.npz
 *.chk
 *.out
 *.log
