@@ -101,19 +101,26 @@ def pair_overlap(left, right, cross):
     return np.array([[singlet_overlap(a, b, cross) for b in right] for a in left])
 
 
+def polar_overlap(overlap):
+    """Return the nearest unitary and singular values of a two-state overlap."""
+    overlap = np.asarray(overlap, dtype=complex)
+    if overlap.shape != (2, 2) or not np.isfinite(overlap).all():
+        raise ValueError("Require a finite two-state overlap")
+    u, singular, vh = np.linalg.svd(overlap)
+    if singular[-1] <= 64 * np.finfo(float).eps * max(1., singular[0]):
+        raise GaugeFailure("Two-state overlap lost numerical rank")
+    return u @ vh, singular
+
+
 def overlap_coupling(overlap, interval):
     """Return polar Q, singular values and principal log(Q)/physical interval.
 
     Complex diagonal terms are retained. Numerical rank loss and a principal
     logarithm branch cut are explicit failures; no real-part clipping is used.
     """
-    overlap = np.asarray(overlap, dtype=complex)
-    if overlap.shape != (2, 2) or not np.isfinite(overlap).all() or not np.isfinite(interval) or interval == 0:
-        raise ValueError("Require a finite two-state overlap and nonzero interval")
-    u, singular, vh = np.linalg.svd(overlap)
-    if singular[-1] <= 64 * np.finfo(float).eps * max(1., singular[0]):
-        raise GaugeFailure("Two-state overlap lost numerical rank")
-    q = u @ vh
+    if not np.isfinite(interval) or interval == 0:
+        raise ValueError("Require a finite nonzero interval")
+    q, singular = polar_overlap(overlap)
     phases = np.angle(np.linalg.eigvals(q))
     if np.any(np.pi - np.abs(phases) <= 64 * np.finfo(float).eps):
         raise GaugeFailure("Overlap logarithm is on its principal branch cut")

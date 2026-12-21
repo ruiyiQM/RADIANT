@@ -33,12 +33,22 @@ import tempfile
 
 import numpy as np
 
-from .core.coupling import ZeroNACError
+from .core.coupling import PaperFD, ZeroNACError, geometric_overlap, overlap_phases
+from .core.execution import LocalExecution, Observation
+from .methods.mash import MASH
 
 
 HOP_EVENT_DTYPE = np.dtype([
     ("step", "i8"), ("time", "f8"), ("from_state", "i8"), ("to_state", "i8"),
     ("outcome", "U16"), ("kinetic_energy_parallel", "f8"), ("energy_gap", "f8")])
+
+
+def _midpoint_stays_on_surface(spin_z, velocity, nac_start, nac_end, duration):
+    # Phase factors preserve Sz. The coupling rotates the Bloch sphere by twice its mixing angle.
+    # Interpolation keeps the midpoint rate within the bound from the two endpoints.
+    rate = np.max(np.abs([np.sum(velocity * nac_start), np.sum(velocity * nac_end)]))
+    bound = 2 * np.sin(np.minimum(np.pi / 2, .5 * duration * rate))
+    return abs(spin_z) > 2 * bound + 1e-6
 
 
 class Trajectory:
@@ -47,9 +57,16 @@ class Trajectory:
     The single-state route also covers large-alpha following of an explicitly
     prepared branch; its force and clock remain physical and unscaled.
     Set hop_tolerance to resolve spin crossings inside a nuclear step.
+    Set coupling="geometric" to integrate the supplied NAC along each segment.
     """
 
-    def __init__(self, execution, nuclei, *, method=None, nac=None, hop_tolerance=None):
+    def __init__(self, execution, nuclei, *, method=None, nac=None, hop_tolerance=None, coupling="overlap"):
+        if coupling not in ("overlap", "geometric"):
+            raise ValueError("coupling must be 'overlap' or 'geometric'")
+        if coupling == "geometric" and (method is None or nac is None):
+            raise ValueError("geometric coupling requires both a MASH method and a NAC provider")
+        if coupling == "geometric" and isinstance(nac, PaperFD):
+            raise ValueError("geometric coupling requires analytic ZVectorNAC")
         if hop_tolerance is not None and (method is None or not np.isfinite(hop_tolerance)
                                           or not 0 < hop_tolerance < 1):
             raise ValueError("hop_tolerance requires MASH and must be between zero and one")
@@ -60,21 +77,50 @@ class Trajectory:
             from .backends.pyscf_nac import ZVectorNAC
             nac = ZVectorNAC()
         self.nac = nac
+        self.coupling, self._current_nac = coupling, None
         if not np.allclose(execution.positions, nuclei.positions, atol=1e-12, rtol=0):
             raise ValueError("Electronic and nuclear geometries differ")
-        self.observation = execution.observe(forces=True)
-        if len(self.observation.energies) != (1 if method is None else 2):
+        self._selective_forces = isinstance(execution, LocalExecution)
+        observation = execution.observe(forces=not self._selective_forces)
+        if len(observation.energies) != (1 if method is None else 2):
             raise ValueError("Method/state count mismatch")
-        self.time = self.observation.time
+        self.observation = observation
+        self.time = observation.time
         self.initial_time = self.time
         self.nuclear_dt = None
         self.frames, self.hop_events = [], []
-        self.initial_energies = self.observation.energies.copy()
+        self.initial_energies = observation.energies.copy()
         self.failure = None
 
     @property
     def active_state(self):
         return 0 if self.method is None else self.method.active_state
+
+    @property
+    def energies(self):
+        """Electronic energies at the last accepted geometry."""
+        return self._observation.energies
+
+    @property
+    def observation(self):
+        """Last accepted energies and forces, including any inactive state."""
+        if self._observation.forces is None:
+            state, force = self._force_cache
+            forces = np.array([force if i == state else self.execution.force(i)
+                               for i in range(len(self.energies))])
+            self._observation = Observation(self._observation.time, self.energies, forces)
+        return self._observation
+
+    @observation.setter
+    def observation(self, observation):
+        state = self.active_state
+        self._force_cache = state, self._force(observation, state)
+        self._observation = observation
+
+    def _force(self, observation, state):
+        if observation.forces is None:
+            return self.execution.force(state)
+        return observation.forces[state]
 
     def step(self, dt, *, n_substeps=1, output=None, requested_steps=None):
         if not np.isfinite(dt) or dt <= 0:
@@ -85,7 +131,8 @@ class Trajectory:
             raise ValueError("A trajectory uses one fixed nuclear dt")
         before = self.execution.snapshot()
         nuclei_before, method_before = deepcopy(self.nuclei), deepcopy(self.method)
-        observation_before, time_before = self.observation, self.time
+        observation_before, force_before, time_before = self._observation, self._force_cache, self.time
+        nac_before = self._current_nac
         dt_before, event_count = self.nuclear_dt, len(self.hop_events)
         active = self.active_state
         number = len(self.frames) + 1
@@ -93,15 +140,23 @@ class Trajectory:
         event = None
         events = []
         try:
-            start, momentum, observation = self.nuclei.positions, self.nuclei.momenta, self.observation
+            start, momentum, observation = self.nuclei.positions, self.nuclei.momenta, observation_before
+            active_force = (force_before[1] if observation.forces is None and force_before[0] == active
+                            else self._force(observation, active))
             start_execution, start_method = before, method_before
+            geometric = self.coupling == "geometric"
+            current_nac = nac_before
+            if geometric and current_nac is None:
+                current_nac = self.nac.compute(self.execution).raw
             for hops in range(9):
                 duration = dt if hops == 0 and self.hop_tolerance is None else target_time - observation.time
-                end, momentum, result = self._advance_segment(
+                (end, half_momentum, result, interval), current_nac = self._advance_segment(
                     start, momentum, observation, active, duration, target_time, n_substeps,
-                    start_execution, start_method
+                    start_execution, start_method, current_nac, active_force
                 )
                 observation = result.observation
+                active_force = self._force(observation, active)
+                momentum = half_momentum + .5 * interval * active_force
                 candidate = self.active_state
                 if candidate == active:
                     break
@@ -110,7 +165,9 @@ class Trajectory:
                 if hops == 8:
                     raise RuntimeError("More than eight hops in one nuclear step; reduce dt")
                 try:
-                    direction = self.nac.compute(self.execution).raw
+                    direction = current_nac if current_nac is not None else self.nac.compute(self.execution).raw
+                    if geometric:
+                        current_nac = direction
                     momentum, outcome, kinetic = self.method.resolve_hop(
                         momentum, direction, observation.energies, self.nuclei.masses, initial_state=active
                     )
@@ -120,6 +177,8 @@ class Trajectory:
                 event[4:6] = [outcome, kinetic]
                 events.append(tuple(event))
                 event = None
+                if self.active_state != active:
+                    active_force = self._force(observation, self.active_state)
                 if self.hop_tolerance is None or observation.time >= target_time:
                     break
                 start, active = end, self.active_state
@@ -135,7 +194,9 @@ class Trajectory:
                 "spin": self.method.spin.copy() if self.method is not None else np.empty(0),
                 "overlap": result.overlap_raw.copy() if result.overlap_raw is not None else np.empty((0,0)),
             }
-            self.observation, self.time = observation, observation.time
+            self._observation, self.time = observation, observation.time
+            self._force_cache = self.active_state, active_force
+            self._current_nac = current_nac
             self.nuclear_dt = dt
             self.frames.append(frame)
             self.hop_events.extend(events)
@@ -145,7 +206,9 @@ class Trajectory:
         except BaseException as exc:
             self.execution.restore(before)
             self.nuclei = nuclei_before
-            self.observation, self.time, self.nuclear_dt = observation_before, time_before, dt_before
+            self._observation, self._force_cache = observation_before, force_before
+            self.time, self.nuclear_dt = time_before, dt_before
+            self._current_nac = nac_before
             del self.frames[number - 1:]
             del self.hop_events[event_count:]
             if self.method is not None:
@@ -159,26 +222,40 @@ class Trajectory:
             raise
         return frame
 
-    def _segment(self, start, momentum, observation, active, duration, end_time, n_substeps):
-        """Advance nuclear, orbital and mapping variables over one Verlet segment."""
-        half_momentum = momentum + .5 * duration * observation.forces[active]
+    def _segment(self, start, momentum, observation, active_force, duration, end_time, n_substeps):
+        """Advance the drift and orbitals, deferring the final kick until selection."""
+        half_momentum = momentum + .5 * duration * active_force
         velocity = half_momentum / self.nuclei.masses[:, None]
         displacement = duration * velocity
         end = start + displacement
         result = self.execution.advance(end, end_time - observation.time, midpoint=start + .5 * displacement,
-                                        n_substeps=n_substeps, forces=True)
-        momentum = half_momentum + .5 * duration * result.observation.forces[active]
-        if self.method is not None:
-            self.method.propagate(observation.energies, result.observation.energies,
-                                  result.overlap_raw, duration)
-        return end, momentum, result
+                                        n_substeps=n_substeps, forces=not self._selective_forces)
+        return end, half_momentum, result, velocity
 
     def _advance_segment(self, start, momentum, observation, active, duration, end_time, n_substeps,
-                         before, method_before):
+                         before, method_before, nac_start, active_force):
         """Return the full segment or the first bracketed equator crossing."""
+        nac_end = nac_end_aligned = None
+
         def trial(fraction):
+            nonlocal nac_end, nac_end_aligned
             time = end_time if fraction == 1. else observation.time + fraction * duration
-            return self._segment(start, momentum, observation, active, fraction * duration, time, n_substeps)
+            interval = fraction * duration
+            end, half_momentum, result, velocity = self._segment(
+                start, momentum, observation, active_force, interval, time, n_substeps)
+            overlap = result.overlap_raw
+            if nac_start is not None:
+                if fraction == 1.:
+                    phases = overlap_phases(overlap)
+                    nac_end = self.nac.compute(self.execution).raw
+                    nac_end_aligned = (phases[0] * phases[1].conj()) * nac_end
+                # Crossing probes share the full trial's endpoints in the start gauge.
+                interpolated = (1. - fraction) * nac_start + fraction * nac_end_aligned
+                overlap = geometric_overlap(overlap, velocity, nac_start, interpolated, interval,
+                                            end_in_start_gauge=True)
+            if self.method is not None:
+                self.method.propagate(observation.energies, result.observation.energies, overlap, interval)
+            return end, half_momentum, result, interval
 
         def restore(execution, method):
             self.execution.restore(execution)
@@ -187,26 +264,30 @@ class Trajectory:
 
         result = trial(1.)
         if self.hop_tolerance is None:
-            return result
+            return result, nac_end
 
         upper = 1.
         if self.active_state == active:
             # A midpoint probe can bracket a pair of crossings with equal endpoint signs.
+            if nac_start is not None and type(self.method) is MASH and "propagate" not in vars(self.method):
+                velocity = (momentum + .25 * duration * active_force) / self.nuclei.masses[:, None]
+                if _midpoint_stays_on_surface(method_before.spin[2], velocity, nac_start, nac_end_aligned, duration):
+                    return result, nac_end
             final, final_method = self.execution.snapshot(), deepcopy(self.method)
             restore(before, method_before)
             mid_time = observation.time + .5 * duration
             if not observation.time < mid_time < end_time:
                 restore(final, final_method)
-                return result
+                return result, nac_end
             midpoint_result = trial(.5)
             if self.active_state == active:
                 restore(final, final_method)
-                return result
+                return result, nac_end
             result, upper = midpoint_result, .5
 
         side = 2 * self.active_state - 1
         if abs(self.method.spin[2]) < self.hop_tolerance:
-            return result
+            return result, nac_end if upper == 1. else None
 
         from scipy.interpolate import CubicSpline
 
@@ -223,7 +304,7 @@ class Trajectory:
             result = trial(fraction)
             new_side = side * self.method.spin[2]
             if 0 < new_side < self.hop_tolerance:
-                return result
+                return result, None
             samples[fraction] = new_side - goal
             times = np.array(sorted(samples))
             values = np.array([samples[t] for t in times])

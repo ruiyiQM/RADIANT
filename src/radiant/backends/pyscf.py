@@ -28,15 +28,90 @@ The optional paper_real convention explicitly reproduces the restricted
 TDMASH v0.1.0 density approximation; complex is the native PySCF functional.
 """
 
-from copy import deepcopy
+from collections import OrderedDict
+from copy import copy, deepcopy
+from hashlib import sha256
+import inspect
 
 import numpy as np
-from pyscf import dft, gto, scf
+from pyscf import dft, gto, lib, scf
+from pyscf.dft import numint
 from pyscf.lib import logger
 
 from radiant.backends import _reject_implicit_solvent
 from radiant.core.state import OrbitalState
 from radiant.core.transport import lowdin, lowdin_pulay
+
+
+_GEOM_CACHE = OrderedDict()
+_GRID_CONFIG = ("level", "atom_grid", "prune", "radi_method", "radii_adjust", "becke_scheme",
+                "atomic_radii", "alignment", "cutoff", "symmetry")
+_GRID_FIELDS = ("coords", "weights", "non0tab", "screen_index", "atm_idx", "quadrature_weights")
+
+
+def _geometry_key(mf, positions):
+    mol = mf.mol
+    env = mol._env.copy()
+    for start in mol._atm[:, gto.PTR_COORD]:
+        env[start:start + 3] = 0.
+    env[gto.mole.AS_RINV_ORIG_ATOM] = 0.
+    digest = sha256()
+    for array in (mol._atm, mol._bas, env, positions):
+        data = array.tobytes()
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    config = tuple(getattr(mf.grids, attr) for attr in _GRID_CONFIG)
+    grid_config = tuple((value.dtype.str, value.shape, value.tobytes())
+                        if isinstance(value, np.ndarray) else value for value in config)
+    symbols = tuple(mol.atom_symbol(i) for i in range(mol.natm))
+    digest.update(repr((type(mf).__name__, mol.charge, mol.spin, bool(mol.cart), mol.nucmod, mol.nucprop,
+                        symbols, mol.symmetry, mf._numint.omega, mf._numint.cutoff, grid_config)).encode())
+    return digest.digest()
+
+
+def _exchange_terms(mf):
+    if not isinstance(mf, dft.rks.KohnShamDFT):
+        return ((1., None),)
+    omega, alpha, hybrid = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)
+    terms = ((hybrid, None),) if hybrid else ()
+    if omega and alpha != hybrid:
+        terms += ((alpha - hybrid, abs(omega)),)
+    return terms
+
+
+class _CachedNumInt(numint.NumInt):
+    def __init__(self, base_ni, block_store):
+        self.__dict__.update(vars(base_ni))
+        self._block_store = block_store
+
+    def block_loop(self, mol, grids, nao=None, deriv=0, max_memory=2000, non0tab=None, blksize=None, buf=None):
+        if (non0tab is not None or blksize is not None or buf is not None or grids.coords is None
+                or mol is not grids.mol):
+            yield from super().block_loop(mol, grids, nao, deriv, max_memory, non0tab, blksize, buf)
+            return
+        nao_val = mol.nao if nao is None else nao
+        ngrids = grids.coords.shape[0]
+        comp = (deriv + 1) * (deriv + 2) * (deriv + 3) // 6
+        if ngrids * nao_val * comp * 8 > 96 * 1024**2:
+            yield from super().block_loop(mol, grids, nao, deriv, max_memory)
+            return
+
+        # Use one block size across the Fock and response memory budgets.
+        sat_blk = max(4, min(ngrids // numint.BLKSIZE + 1, 1200)) * numint.BLKSIZE
+        slot = (nao_val, deriv)
+        cached = self._block_store.get(slot)
+        if (cached is None or cached[0] is not grids.coords or cached[1] is not grids.weights
+                or cached[2] is not grids.non0tab or cached[3] != sat_blk):
+            built = []
+            for ao, mask, weight, coords in super().block_loop(mol, grids, nao, deriv, max_memory, blksize=sat_blk):
+                raw_buf = numint._empty_aligned(ao.size)
+                ao_copy = np.ndarray(ao.shape, dtype=ao.dtype, buffer=raw_buf, strides=ao.strides)
+                np.copyto(ao_copy, ao)
+                ao_copy.setflags(write=False)
+                built.append((ao_copy, mask, weight, coords))
+            cached = (grids.coords, grids.weights, grids.non0tab, sat_blk, tuple(built))
+            self._block_store[slot] = cached
+        yield from cached[4]
 
 
 def validate_molecular_mf(mean_field):
@@ -66,11 +141,16 @@ class PySCFProvider:
         self.mf = deepcopy(mean_field)
         self.mf._opt = {}  # PySCF serialization clears this lazy direct-SCF cache to None.
         self.density_convention = density_convention
+        self._blocks = {}
+        self._veff_cache = None
 
     def __deepcopy__(self, memo):
         result = type(self).__new__(type(self))
         memo[id(self)] = result
-        result.__dict__ = deepcopy(self.__dict__, memo)
+        result.__dict__ = deepcopy({key: value for key, value in vars(self).items()
+                                    if key not in ("_blocks", "_veff_cache")}, memo)
+        result._blocks = {}
+        result._veff_cache = None
         result.mf._opt = {}
         return result
 
@@ -88,21 +168,59 @@ class PySCFProvider:
         return OrbitalState(tuple(c[:, f > 0] for c, f in zip(coeff, occ)),
                             tuple(f[f > 0] for f in occ))
 
+    def _standard_ks(self):
+        mf = self.mf
+        return (type(mf) in (dft.rks.RKS, dft.uks.UKS)
+                and type(mf._numint) is numint.NumInt
+                and not any(inspect.isroutine(value) for value in vars(mf._numint).values())
+                and type(mf.grids) is dft.gen_grid.Grids
+                and getattr(mf, "small_rho_cutoff", 0) <= 1e-20)
+
     def prepare_geometry(self, positions):
         positions = np.asarray(positions, dtype=float)
         if positions.shape != self.positions.shape or not np.isfinite(positions).all():
             raise ValueError("Invalid molecular geometry")
         if np.array_equal(positions, self.positions):
             return self.overlap
+        self._veff_cache = None
+        standard_ks = self._standard_ks()
+        if standard_ks:
+            key = _geometry_key(self.mf, positions)
+            entry = _GEOM_CACHE.get(key)
+            candidate = self.mf.view(type(self.mf))
+            candidate.grids = copy(self.mf.grids)
+            if entry is not None:
+                _GEOM_CACHE.move_to_end(key)
+                template, overlap, grid_data, blocks = entry
+                candidate.reset(template.copy(deep=False))
+                for attr, value in grid_data.items():
+                    setattr(candidate.grids, attr, value)
+                self.mf, self._blocks = candidate, blocks
+                return overlap.copy()
+        else:
+            self._blocks = {}
+            candidate = deepcopy(self.mf)
+
         mol = self.mf.mol.set_geom_(positions, unit="Bohr", inplace=False)
-        candidate = deepcopy(self.mf)
         candidate.reset(mol)
         overlap = candidate.get_ovlp()
         lowdin(overlap)
         if mol.ao_labels() != self.mf.mol.ao_labels():
             raise ValueError("AO identity changed")
+        if standard_ks:
+            candidate.grids.build(with_non0tab=True)
+            grid_data = {}
+            for attr in _GRID_FIELDS:
+                value = getattr(candidate.grids, attr, None)
+                if isinstance(value, np.ndarray):
+                    value.setflags(write=False)
+                grid_data[attr] = value
+            self._blocks = {}
+            _GEOM_CACHE[key] = mol, overlap, grid_data, self._blocks
+            if len(_GEOM_CACHE) > 2:
+                _GEOM_CACHE.popitem(last=False)
         self.mf = candidate
-        return overlap
+        return overlap.copy() if standard_ks else overlap
 
     def _density(self, density):
         dm = np.asarray(density)
@@ -113,16 +231,39 @@ class PySCFProvider:
             raise ValueError("Density must be finite and Hermitian with the model's spin shape")
         return dm.real if self.density_convention == "paper_real" else dm
 
+    def _eval_veff(self, dm):
+        mf = self.mf
+        dm_eff = np.ascontiguousarray(dm.real) if not _exchange_terms(mf) else dm
+        grids = getattr(mf, "grids", None)
+        coords = getattr(grids, "coords", None)
+        omega = getattr(getattr(mf, "_numint", None), "omega", None)
+        xc = getattr(mf, "xc", None)
+        cached = self._veff_cache
+        if (cached is not None and cached[0] is mf.mol and cached[1] is coords
+                and cached[2] == xc and cached[3] == omega and cached[4].dtype == dm_eff.dtype
+                and np.array_equal(cached[4], dm_eff)):
+            return dm_eff, cached[5]
+        if self._standard_ks():
+            with lib.temporary_env(mf, _numint=_CachedNumInt(mf._numint, self._blocks)):
+                vhf = mf.get_veff(mf.mol, dm_eff)
+        else:
+            vhf = mf.get_veff(mf.mol, dm_eff)
+        dm_saved = dm_eff.copy()
+        dm_saved.setflags(write=False)
+        coords_after = getattr(getattr(mf, "grids", None), "coords", None)
+        self._veff_cache = (mf.mol, coords_after, xc, omega, dm_saved, vhf)
+        return dm_eff, vhf
+
     def fock(self, density, time=0.):
         """Physical H[P], evaluated with the joint alpha/beta trial density."""
         if not np.isfinite(time):
             raise ValueError("Physical time must be finite")
-        dm = self._density(density)
-        return self.mf.get_hcore() + self.mf.get_veff(dm=dm)
+        _, vhf = self._eval_veff(self._density(density))
+        return self.mf.get_hcore() + vhf
 
     def energy(self, state):
-        dm = self._density(state.density())
-        return float(self.mf.energy_tot(dm=dm).real)
+        dm, vhf = self._eval_veff(self._density(state.density()))
+        return float(self.mf.energy_tot(dm=dm, h1e=self.mf.get_hcore(), vhf=vhf).real)
 
     def forces(self, state):
         """Negative dE/dR at fixed X=S**(1/2) C, including DFT grid response.
@@ -139,24 +280,15 @@ class PySCFProvider:
         if isinstance(self.mf, dft.rks.KohnShamDFT):
             grad.grid_response = True
         vhf = grad.get_veff(self.mf.mol, dm0.real)
-        if np.any(dm0.imag):
-            # The scalar density/XC potential is real; only exchange needs Im(P).
-            if isinstance(self.mf, dft.rks.KohnShamDFT):
-                omega, alpha, hybrid = self.mf._numint.rsh_and_hybrid_coeff(
-                    self.mf.xc, spin=self.mf.mol.spin)
-                imaginary = np.zeros((2 if self.unrestricted else 1, 3, *dm0.shape[-2:]))
-                if hybrid:
-                    imaginary += hybrid * np.asarray(grad.get_k(self.mf.mol, dm0.imag)).reshape(imaginary.shape)
-                if omega and alpha != hybrid:
-                    imaginary += (alpha - hybrid) * np.asarray(
-                        grad.get_k(self.mf.mol, dm0.imag, omega=omega)).reshape(imaginary.shape)
-                imaginary *= -1 if self.unrestricted else -.5
-            else:
-                imaginary = np.asarray(grad.get_veff(self.mf.mol, dm0.imag)).reshape(
-                    (len(dm), 3, *dm0.shape[-2:]))
-            derivative = np.asarray(vhf, dtype=complex).reshape(imaginary.shape) + 1j * imaginary
-        else:
-            derivative = np.asarray(vhf).reshape((len(dm), 3, *dm0.shape[-2:]))
+        terms = _exchange_terms(self.mf)
+        use_complex_exchange = bool(terms) and np.any(dm0.imag)
+        derivative = np.asarray(vhf, dtype=complex if use_complex_exchange else None).reshape(
+            (len(dm), 3, *dm0.shape[-2:]))
+        if use_complex_exchange:
+            imaginary = np.zeros(derivative.shape)
+            for weight, omega in terms:
+                imaginary += weight * grad.get_k(self.mf.mol, dm0.imag, omega=omega).reshape(derivative.shape)
+            derivative = derivative - (1j if self.unrestricted else .5j) * imaginary
         metric_density = sum(lowdin_pulay(self.overlap, d, h) for d, h in zip(dm, focks))
         hcore_deriv = grad.hcore_generator(self.mf.mol)
         s1 = grad.get_ovlp(self.mf.mol)

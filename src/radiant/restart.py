@@ -104,7 +104,8 @@ def save_checkpoint(run, path):
     if type(execution) is not LocalExecution:
         raise ValueError("Restart requires LocalExecution")
     models = [_model(p) for p in execution.providers]
-    if run.method is not None and (type(run.method) is not MASH or set(vars(run.method)) != {"coefficients", "direction_mode"}):
+    if run.method is not None and (type(run.method) is not MASH or
+            set(vars(run.method)) != {"coefficients", "direction_mode", "frustrated_hop"}):
         raise ValueError("Restart requires the built-in MASH method")
     arrays = {"positions": run.nuclei.positions, "momenta": run.nuclei.momenta, "masses": run.nuclei.masses,
               "energies": run.observation.energies, "forces": run.observation.forces,
@@ -135,7 +136,9 @@ def save_checkpoint(run, path):
             "options": asdict(execution.options), "alphas": execution.alphas,
             "time": execution.time, "initial_time": run.initial_time, "nuclear_dt": run.nuclear_dt,
             "mash": run.method is not None, "nac": _nac_settings(run.nac), "hop_tolerance": run.hop_tolerance,
+            "coupling": run.coupling,
             "direction_mode": run.method.direction_mode if run.method is not None else None,
+            "frustrated_hop": run.method.frustrated_hop if run.method is not None else None,
             "frames": len(run.frames), "failure": run.failure}
     arrays["metadata"] = np.array(json.dumps(_plain(info), sort_keys=True, allow_nan=False))
     path = Path(path)
@@ -208,12 +211,14 @@ def load_checkpoint(path, providers):
         if info["mash"]:
             coefficients = arrays["method_coefficients"]
             method = MASH(coefficients_to_spin(coefficients),
-                          direction_mode=info.get("direction_mode", "principal_axis"))
+                          direction_mode=info.get("direction_mode", "principal_axis"),
+                          frustrated_hop=info.get("frustrated_hop", "spin_flip"))
             method.coefficients = coefficients.copy()
         nac = None
         if info["nac"] is not None:
             settings = info["nac"]["options"].copy()
             if info["nac"]["kind"] == "zvector":
+                settings.pop("warm_start", None)  # Pre-audit geometric checkpoints.
                 nac = ZVectorNAC(**settings)
             elif info["nac"]["kind"] == "paper_fd":
                 settings["options"] = CNOptions(**settings["options"])
@@ -221,7 +226,8 @@ def load_checkpoint(path, providers):
                 nac = PaperFD(**settings)
             else:
                 raise ValueError("Unknown checkpoint NAC implementation")
-        run = Trajectory(execution, nuclei, method=method, nac=nac, hop_tolerance=info.get("hop_tolerance"))
+        run = Trajectory(execution, nuclei, method=method, nac=nac, hop_tolerance=info.get("hop_tolerance"),
+                         coupling=info.get("coupling", "overlap"))
         energies, forces = arrays["energies"], arrays["forces"]
         if (energies.shape != run.observation.energies.shape or forces.shape != run.observation.forces.shape or
                 not np.allclose(energies, run.observation.energies, atol=1e-8, rtol=0) or

@@ -26,13 +26,14 @@
 import unittest
 
 import numpy as np
-from numpy.testing import assert_allclose
+from numpy.testing import assert_allclose, assert_array_equal
 from scipy.integrate import solve_ivp
 from scipy.linalg import expm
 
 from radiant.core.propagation import CNOptions, StepFailure, crank_nicolson
 from radiant.core.state import NuclearState, OrbitalState
 from radiant.core.transport import lowdin, transport
+from radiant.numerics import cayley_frequency
 
 
 class PropagationTests(unittest.TestCase):
@@ -53,6 +54,67 @@ class PropagationTests(unittest.TestCase):
                 reverse, _ = crank_nicolson(final, s, lambda dm, t: h, 2.+dt, -dt,
                     alpha=3., options=CNOptions(variant, 1e-12))
                 assert_allclose(reverse.coefficients[0], state.coefficients[0], atol=1e-12, rtol=0)
+
+    def test_shifted_cayley_frequency_in_the_ao_metric(self):
+        overlap = np.array([[1., .2], [.2, 1.3]])
+        inverse, half = lowdin(overlap)
+        levels = np.array([-.8, .2])
+        fock = half @ np.diag(levels) @ half
+        state = OrbitalState((inverse @ np.full((2, 1), 1 / np.sqrt(2)),), ([2],))
+        shift, alpha, dt = -.3, 5., .5
+        for variant in ("cn", "cn_accelerated"):
+            options = CNOptions(variant, 1e-12, energy_shift=shift)
+            final, diagnostic = crank_nicolson(state, overlap, lambda d, t: fock,
+                                               0., dt, alpha=alpha, options=options)
+            frequencies = cayley_frequency(alpha * (levels - shift), dt)
+            actual = (half @ final.coefficients[0]).ravel()
+            assert_allclose(actual[1] / actual[0], np.exp(-1j * dt * np.diff(frequencies)[0]),
+                            atol=1e-12, rtol=0)
+            self.assertLess(diagnostic.residual, 1e-12)
+
+    def test_shift_changes_small_step_density_only_at_third_order(self):
+        fock = np.diag([-.8, .2])
+        state = OrbitalState((np.full((2, 1), 1 / np.sqrt(2)),), ([2],))
+        differences = []
+        for dt in (.02, .01):
+            default, before = crank_nicolson(state, np.eye(2), lambda d, t: fock, 0., dt)
+            zero, after = crank_nicolson(state, np.eye(2), lambda d, t: fock, 0., dt,
+                                         options=CNOptions(energy_shift=0.0))
+            assert_array_equal(default.coefficients[0], zero.coefficients[0])
+            self.assertEqual(before, after)
+            shifted, _ = crank_nicolson(state, np.eye(2), lambda d, t: fock, 0., dt,
+                                        options=CNOptions(energy_shift=-.3))
+            differences.append(np.linalg.norm(default.density() - shifted.density()))
+            self.assertAlmostEqual(np.trace(fock @ shifted.density()).real,
+                                   np.trace(fock @ state.density()).real, places=14)
+        self.assertAlmostEqual(differences[0] / differences[1], 8., places=2)
+        for shift in (np.inf, np.nan, 1j, 1 + 0j, True, "1", np.array(1.)):
+            with self.subTest(shift=shift), self.assertRaises(ValueError):
+                CNOptions(energy_shift=shift)
+
+    def test_tight_anderson_regularization_is_independent_of_shift(self):
+        angle = .01
+        state = OrbitalState((np.array([[np.cos(angle)], [np.sin(angle)]]),), ([2],))
+        initial_density = state.density().real
+        overlap = np.eye(2)
+
+        def fock(dm, time):
+            return np.diag([-.5, .5]) + 2 * (dm.real - initial_density)
+
+        results = []
+        for shift in (0., 1e-300):
+            options = CNOptions(tolerance=1e-9, max_iterations=20, energy_shift=shift,
+                                anderson_regularization=1e-18)
+            final, diagnostic = crank_nicolson(state, overlap, fock, 0., 1., options=options)
+            self.assertLess(diagnostic.residual, options.tolerance)
+            self.assertLess(diagnostic.coefficient_change, options.tolerance)
+            results.append((final.coefficients[0], diagnostic))
+        assert_array_equal(results[0][0], results[1][0])
+        self.assertEqual(results[0][1], results[1][1])
+
+        for regularization in (0., -1e-10, np.inf, np.nan, 1j, True, "1"):
+            with self.subTest(regularization=regularization), self.assertRaises(ValueError):
+                CNOptions(anderson_regularization=regularization)
 
     def test_nonlinear_ao_residual_and_physical_clock(self):
         initial = np.array([[np.cos(1e-3)], [np.sin(1e-3)]], complex)

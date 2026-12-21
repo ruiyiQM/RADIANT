@@ -26,12 +26,33 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .overlap import overlap_coupling
+from .overlap import GaugeFailure, overlap_coupling
 from .propagation import CNOptions
 
 
 class ZeroNACError(ValueError):
     """The NAC has no real momentum-rescaling direction."""
+
+
+def overlap_phases(raw_overlap):
+    """Diagonal phases from the left to the right execution gauge."""
+    diagonal = np.asarray(raw_overlap, dtype=complex).diagonal()
+    modulus = abs(diagonal)
+    if np.any(modulus < .5):
+        raise GaugeFailure("Geometric coupling requires diagonal overlaps of magnitude at least 0.5")
+    return diagonal / modulus
+
+
+def geometric_overlap(raw_overlap, velocity, nac_start, nac_end, dt, *, end_in_start_gauge=False):
+    """Integrate the midpoint geometric coupling and apply the endpoint gauge."""
+    phases = overlap_phases(raw_overlap)
+    if not end_in_start_gauge:
+        nac_end = (phases[0] * phases[1].conj()) * nac_end
+    rate = .5 * (np.sum(velocity * nac_start) + np.sum(velocity * nac_end))
+    angle = dt * abs(rate)
+    diagonal = np.cos(angle)
+    off_diagonal = np.sinc(angle / np.pi) * dt * rate
+    return np.array([[diagonal, off_diagonal], [-off_diagonal.conj(), diagonal]]) * phases
 
 
 def select_hop_axis(coupling, *, c_initial=None, c_target=None, direction_mode="coherence"):

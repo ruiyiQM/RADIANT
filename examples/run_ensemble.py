@@ -5,9 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from radiant import PaperFD
-from radiant.methods.mash import legacy_to_public_spin
-from run_diimide import add_dynamics_arguments, run_mash
+from run_diimide import add_dynamics_arguments, dynamics_settings, hopping_settings, load_initial_conditions, run_mash
 
 
 INITIAL_CONDITIONS = Path(__file__).resolve().parents[1] / "initial_conditions" / "ensemble_ic.npz"
@@ -18,20 +16,21 @@ def main():
     parser.add_argument("--steps", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True, help="directory for per-trajectory NPZ files")
     parser.add_argument("--start", type=int, default=0, help="first sample, zero-based")
-    parser.add_argument("--stop", type=int, default=100, help="stop before this sample")
+    parser.add_argument("--stop", type=int, help="stop before this sample (default: end of archive)")
     add_dynamics_arguments(parser)
     args = parser.parse_args()
-    if not 0 <= args.start < args.stop <= 100 or args.steps < 0:
-        parser.error("choose 0 <= start < stop <= 100 and nonnegative steps")
-    with np.load(INITIAL_CONDITIONS, allow_pickle=False) as archive:
-        coords, velocities, spins = (archive[name] for name in ("coords", "vel", "spin"))
+    coords, velocities, spins, masses = load_initial_conditions(args.ic or INITIAL_CONDITIONS)
+    stop = len(coords) if args.stop is None else args.stop
+    if not 0 <= args.start < stop <= len(coords):
+        parser.error("choose a nonempty sample range within the archive")
+    if args.steps < 0 or args.n_substeps < 1 or not np.isfinite(args.dt) or args.dt <= 0:
+        parser.error("choose nonnegative steps, positive dt and positive n-substeps")
+    settings = dynamics_settings(args)
     args.output.mkdir(parents=True, exist_ok=True)
-    nac = PaperFD(subtract_drift=False) if args.nac == "paper-fd" else None
-    for i in range(args.start, args.stop):
-        spin = legacy_to_public_spin(spins[i], legacy_state_order=("ground", "excited"))
+    for i in range(args.start, stop):
         output = args.output / f"trajectory_{i + 1:03d}.npz"
-        run_mash(coords[i], velocities[i], spin, alpha=args.alpha, dt=args.dt, steps=args.steps,
-                 output=output, nac=nac, hop_tolerance=args.hop_tolerance, direction_mode=args.direction_mode)
+        run_mash(coords[i], velocities[i], spins[i], masses=masses, output=output,
+                 **settings, **hopping_settings(args, output))
         print(output, flush=True)
 
 

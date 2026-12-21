@@ -11,6 +11,7 @@ from numpy.testing import assert_allclose
 
 from radiant.backends.pyscf import PySCFProvider
 from radiant.core.execution import LocalExecution
+from radiant.core.overlap import GaugeFailure, overlap_coupling
 from radiant.core.propagation import CNOptions
 from radiant.core.state import NuclearState
 from radiant.driver import Trajectory, follow_path
@@ -19,6 +20,31 @@ from toy_provider import ToyProvider
 
 
 class ExecutionTests(unittest.TestCase):
+    def test_shift_leaves_moving_molecular_forces_and_energies_physical(self):
+        provider = PySCFProvider(mean_field("rhf"))
+        nuclei = NuclearState(provider.positions, [[0., 0., .3], [0., 0., -.4]], [1836., 1836.])
+        trajectories = [Trajectory(LocalExecution([deepcopy(provider)], alphas=[3.],
+                        options=CNOptions(energy_shift=shift, tolerance=1e-12)), nuclei)
+                        for shift in (0., -.4)]
+        reference, shifted = trajectories
+        initial_energy = reference.initial_energies[0] + nuclei.kinetic_energy
+        for run in trajectories:
+            run.run(5, .002)
+            self.assertGreater(np.linalg.norm(run.execution.providers[0].overlap - provider.overlap), 1e-6)
+            assert_allclose([f["total_energy"] for f in run.frames], initial_energy, atol=2e-12, rtol=0)
+        assert_allclose(shifted.observation.forces, reference.observation.forces, atol=2e-12, rtol=0)
+        assert_allclose(shifted.observation.energies, reference.observation.energies, atol=2e-12, rtol=0)
+
+    def test_execution_accepts_an_overlap_on_the_logarithm_branch_cut(self):
+        run = LocalExecution([ToyProvider(branch, rate=0.) for branch in (0, 1)],
+                             options=CNOptions(energy_shift=-2.))
+        result = run.advance(run.positions, 1.)
+        assert_allclose(result.overlap_unitary, np.diag([-1., 1.]), atol=1e-14, rtol=0)
+        assert_allclose(result.singular_values, [1., 1.], atol=1e-14, rtol=0)
+        self.assertEqual(run.time, 1.)
+        with self.assertRaisesRegex(GaugeFailure, "branch cut"):
+            overlap_coupling(result.overlap_raw, 1.)
+
     def test_moving_pyscf_endpoint_and_reusable_snapshots(self):
         provider = PySCFProvider(mean_field("rhf"))
         run = LocalExecution([provider], alphas=[2.])

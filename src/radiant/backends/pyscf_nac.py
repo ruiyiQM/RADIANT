@@ -8,7 +8,7 @@ is evaluated in the current execution gauge. A propagated ground state
 is treated as stationary for the orbital response.
 """
 
-from copy import deepcopy
+from copy import copy
 
 import numpy as np
 from pyscf import dft
@@ -18,11 +18,11 @@ from scipy.linalg import null_space
 from scipy.sparse.linalg import LinearOperator, minres
 
 from ..core.coupling import NACResult, ZeroNACError
-from ..core.overlap import GaugeFailure, _determinants, singlet_overlap
+from ..core.overlap import GaugeFailure, _determinants, dto_pair, singlet_overlap
 from ..core.state import OrbitalState
 from ..core.transport import lowdin_decomposition
 from . import _reject_implicit_solvent
-from .pyscf import PySCFProvider
+from .pyscf import PySCFProvider, _CachedNumInt, _exchange_terms
 
 
 def _adjugate(matrix):
@@ -77,16 +77,6 @@ def _transport_generators(ds, values, vectors):
     root = np.sqrt(values)
     y = (vectors.conj().T @ ds @ vectors) / (root[:, None] + root[None, :])
     return -(vectors / root) @ y @ vectors.conj().T
-
-
-def _exchange_terms(mf):
-    if not isinstance(mf, dft.rks.KohnShamDFT):
-        return ((1., None),)
-    omega, alpha, hybrid = mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)
-    terms = ((hybrid, None),) if hybrid else ()
-    if omega and alpha != hybrid:
-        terms += ((alpha - hybrid, abs(omega)),)
-    return terms
 
 
 def _imag_exchange(mf, dm, terms):
@@ -193,15 +183,23 @@ class ZVectorNAC:
             raise ValueError("Z-vector NAC requires a restricted molecular PySCF pair")
 
         provider = execution.providers[0]
-        ground, (gauge_ground, excited) = execution.states[0], execution.gauge
+        ground, (gauge_ground, gauge_excited) = execution.states[0], execution.gauge
         mol, overlap = provider.mf.mol, provider.overlap
         inverse, half, values, vectors = lowdin_decomposition(overlap)
         exchange = _exchange_terms(provider.mf)
         real_only = provider.density_convention == "paper_real" or not exchange
         dm = ground.density()
         occupied = ground.coefficients[0][:, ground.occupations[0] == 2]
-        c, e = _canonical(occupied, provider.fock(dm.real if real_only else dm), inverse, half)
         nocc = occupied.shape[1]
+        n, vectors_re = np.linalg.eigh(half @ dm.real @ half)
+        if real_only:
+            n_h = float(n[-nocc])
+            n_l = float(n[-nocc - 1]) if n.size > nocc else 0.
+            if n_h - n_l <= 64 * np.finfo(float).eps * max(1., abs(n_h)):
+                raise GaugeFailure("Real natural-orbital frontier occupations are degenerate")
+            occupied = (inverse @ vectors_re[:, -nocc:]).real
+        fock = provider.fock(dm.real).real if real_only else provider.fock(dm)
+        c, e = _canonical(occupied, fock, inverse, half)
         co, cv = c[:, :nocc], c[:, nocc:]
         delta = e[nocc:, None] - e[None, :nocc]
 
@@ -210,16 +208,28 @@ class ZVectorNAC:
         if abs(phase) <= 1e-12:
             raise GaugeFailure("Cannot lock the Z-vector coupling to the ground-state DTO gauge")
         phase_lock = phase / abs(phase)
+        if real_only:
+            _, excited = dto_pair((canonical, execution.states[1]), overlap,
+                                  reference=(canonical, gauge_excited), cross=overlap, align_all=False)
+            phase1 = singlet_overlap(excited, gauge_excited, overlap)
+            if abs(phase1) <= 1e-12:
+                raise GaugeFailure("Cannot lock the Z-vector coupling to the excited-state DTO gauge")
+            phase_lock *= phase1 / abs(phase1)
+        else:
+            excited = gauge_excited
         t01 = _transition_density(canonical, excited, overlap)
         t10 = _transition_density(excited, canonical, overlap)
         w = (co.conj().T @ overlap @ t10 @ overlap @ c).T
 
         # Factor Re(P) into weighted real orbitals for PySCF's XC response.
-        n, vectors_re = np.linalg.eigh(half @ dm.real @ half)
         keep = n > 1e-10
         mo, occ = (inverse @ vectors_re[:, keep]) * np.sqrt(n[keep] / 2), np.full(np.count_nonzero(keep), 2.)
-        mf = deepcopy(provider.mf)
+        mf = provider.mf.view(type(provider.mf))
+        if hasattr(provider.mf, "grids"):
+            mf.grids = copy(provider.mf.grids)
         mf._opt = {}
+        if provider._standard_ks():
+            mf._numint = _CachedNumInt(provider.mf._numint, provider._blocks)
         mf.mo_coeff, mf.mo_occ = mo, occ
         response = mf.gen_response(mo, occ, hermi=1)
 
@@ -251,10 +261,11 @@ class ZVectorNAC:
         alpha = np.sqrt(.5) * (n_pp * alpha_e - n_hh * beta_e.conj())
         beta = np.sqrt(.5) * (n_pp * beta_e - n_hh * alpha_e.conj()) - .5 * w[nocc:].conj()
         targets = np.stack((alpha.conj() + beta, 1j * (alpha.conj() - beta)))
+        rhs = targets.real if real_only else targets
         try:
-            zs = self._solve(hessian, np.maximum(delta, .05), targets)
+            zs = self._solve(hessian, np.maximum(delta, .05), rhs)
         except _IndefiniteHessian:
-            zs = self._solve_indefinite_restricted(hessian, delta, targets)
+            zs = self._solve_indefinite_restricted(hessian, delta, rhs)
 
         dms_z = density_change(zs)
         occ_v = (co.conj().T @ veff(dms_z) @ co).conj()
@@ -322,10 +333,16 @@ class ZVectorNAC:
         solved = []
         for target in targets:
             rhs = pack(target)
-            z, status = minres(operator, rhs, M=preconditioner, rtol=self.tolerance,
-                               maxiter=self.max_iterations)
+            limit = 10 * self.tolerance * max(1., np.max(abs(rhs)))
+            z, _ = minres(operator, rhs, M=preconditioner, rtol=self.tolerance,
+                          maxiter=self.max_iterations)
             residual = np.linalg.norm(operator @ z - rhs, ord=np.inf)
-            if status or not np.isfinite(residual) or residual > 10 * self.tolerance * max(1., np.max(abs(rhs))):
+            # MINRES's stopping test can pass before the explicit residual does.
+            if np.isfinite(residual) and residual > limit:
+                z, _ = minres(operator, rhs, x0=z, M=preconditioner, rtol=min(1e-12, self.tolerance),
+                              maxiter=self.max_iterations)
+                residual = np.linalg.norm(operator @ z - rhs, ord=np.inf)
+            if not np.isfinite(residual) or residual > limit:
                 raise RuntimeError("Z-vector MINRES did not converge")
             solved.append(unpack(z))
         return np.stack(solved)

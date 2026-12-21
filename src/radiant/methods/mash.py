@@ -30,7 +30,7 @@ conversion back to coefficients after the paper pi-MASH frustrated flip.
 import numpy as np
 
 from radiant.core.coupling import select_hop_axis
-from radiant.core.overlap import overlap_coupling
+from radiant.core.overlap import polar_overlap
 
 
 def coefficients_to_spin(coefficients):
@@ -67,11 +67,16 @@ def legacy_to_public_spin(spin, *, legacy_state_order):
 
 
 class MASH:
-    def __init__(self, initial_spin, *, direction_mode="coherence"):
+    def __init__(self, initial_spin, *, direction_mode="coherence", frustrated_hop="spin_flip"):
         if direction_mode not in ("coherence", "principal_axis"):
             raise ValueError("direction_mode must be 'coherence' or 'principal_axis'")
+        if frustrated_hop not in ("spin_flip", "reverse_momentum"):
+            raise ValueError("frustrated_hop must be 'spin_flip' or 'reverse_momentum'")
+        if frustrated_hop == "reverse_momentum" and direction_mode != "coherence":
+            raise ValueError("reverse_momentum requires the coherence direction")
         self.coefficients = spin_to_coefficients(initial_spin)
         self.direction_mode = direction_mode
+        self.frustrated_hop = frustrated_hop
 
     @property
     def spin(self):
@@ -86,7 +91,9 @@ class MASH:
         left, right = np.asarray(energy_left), np.asarray(energy_right)
         if left.shape != (2,) or right.shape != (2,) or not np.isfinite([left, right]).all():
             raise ValueError("MASH requires two finite physical energies")
-        q, _, _ = overlap_coupling(overlap, dt)
+        if not np.isfinite(dt) or dt == 0:
+            raise ValueError("Require a finite nonzero interval")
+        q, _ = polar_overlap(overlap)
         candidate = np.exp(-.5j * dt * (left - left[0])) * self.coefficients
         candidate = q.conj().T @ candidate
         candidate *= np.exp(-.5j * dt * (right - right[0]))
@@ -111,6 +118,11 @@ class MASH:
         kinetic = .5 * parallel**2
         gap = energies[1 - initial_state] - energies[initial_state]
         if kinetic < gap:
+            if self.frustrated_hop == "reverse_momentum":
+                if self.spin[2] == 0.:
+                    raise ValueError("Cannot reverse frustrated momentum at an exact spin equator tie")
+                self.coefficients = self.coefficients[::-1].conj()
+                return (weighted - 2 * parallel * axis) * root_mass, "frustrated", kinetic
             self.coefficients = spin_to_coefficients(-self.spin)
             return momentum.copy(), "frustrated", kinetic
         sign = parallel if parallel != 0 else axis.flat[np.argmax(np.abs(axis))]
