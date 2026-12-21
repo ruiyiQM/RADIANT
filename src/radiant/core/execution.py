@@ -78,10 +78,17 @@ class LocalExecution:
     def positions(self):
         return self.providers[0].positions.copy()
 
+    def force(self, state):
+        """Evaluate one state's nuclear force at the resident endpoint."""
+        force = np.asarray(self.providers[state].forces(self.states[state]))
+        if not np.isfinite(force).all():
+            raise ValueError("Non-finite endpoint observation")
+        return force
+
     def observe(self, *, forces=True):
         energies = np.array([p.energy(s) for p, s in zip(self.providers, self.states)])
-        force = np.array([p.forces(s) for p, s in zip(self.providers, self.states)]) if forces else None
-        if not np.isfinite(energies).all() or (force is not None and not np.isfinite(force).all()):
+        force = np.array([self.force(i) for i in range(len(self.states))]) if forces else None
+        if not np.isfinite(energies).all():
             raise ValueError("Non-finite endpoint observation")
         return Observation(self.time, energies, force)
 
@@ -151,12 +158,12 @@ class LocalExecution:
             raw = None
             unitary = singular = gram = None
             if len(states) == 2:
-                from .overlap import dto_pair, overlap_coupling, pair_overlap
+                from .overlap import dto_pair, pair_overlap, polar_overlap
                 cross = self.providers[0].cross_overlap(anchor.providers[0].mf.mol, self.providers[0].mf.mol)
                 self.gauge = dto_pair(self.states, self.providers[0].overlap,
                     reference=anchor.gauge, cross=cross, align_all=gauge_reference is not None)
                 raw = self.overlap(before, self.snapshot())
-                unitary, singular, _ = overlap_coupling(raw, dt)
+                unitary, singular = polar_overlap(raw)
                 gram = pair_overlap(self.gauge, self.gauge, self.providers[0].overlap)
             return StepResult(before.time, self.observe(forces=forces), tuple(diagnostics),
                               raw, unitary, singular, gram)

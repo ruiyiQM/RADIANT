@@ -36,7 +36,7 @@ from scipy.linalg import expm, logm
 
 from radiant.core.coupling import NACResult, ZeroNACError, select_hop_axis
 from radiant.core.execution import LocalExecution
-from radiant.core.overlap import GaugeFailure, dto_pair, overlap_coupling, pair_overlap
+from radiant.core.overlap import GaugeFailure, dto_pair, overlap_coupling, pair_overlap, polar_overlap
 from radiant.core.propagation import StepFailure
 from radiant.core.state import NuclearState, OrbitalState
 from radiant.driver import Trajectory
@@ -102,6 +102,53 @@ class OverlapTests(unittest.TestCase):
 
 
 class SpinTests(unittest.TestCase):
+    def test_global_pi_phase_does_not_change_local_diabatization(self):
+        plus = np.array([[1., 1.], [1., -1.]]) / np.sqrt(2.)
+        overlap = plus @ np.diag([1., .9 * np.exp(.3j)]) @ plus.T
+        q, singular = polar_overlap(-overlap)
+        assert_allclose(q, -plus @ np.diag([1., np.exp(.3j)]) @ plus.T, atol=1e-15, rtol=0)
+        assert_allclose(singular, [1., .9], atol=1e-15, rtol=0)
+        with self.assertRaisesRegex(GaugeFailure, "branch cut"):
+            overlap_coupling(-overlap, .4)
+        spins = []
+        for phase in (1., -1., -np.exp(1e-10j), -np.exp(-1e-10j)):
+            method = MASH([.6, 0., .8])
+            method.propagate([0., .4], [.1, .3], phase * overlap, .4)
+            spins.append(method.spin)
+        assert_allclose(spins[1:], np.repeat([spins[0]], 3, axis=0), atol=1e-14, rtol=0)
+
+    def test_frustrated_momentum_reflection_preserves_transverse_spin_and_energy(self):
+        masses = np.array([2., 5.])
+        momentum = np.array([[.2, -.1, .2], [.1, .1, -.2]])
+        raw = np.array([[1 + 1j, -.2j, 0.], [.4j, -2., 0.]])
+        spin = np.array([.48, .64, .6])
+        method = MASH(spin, frustrated_hop="reverse_momentum")
+        before = method.spin
+        axis = ((spin[0] - 1j * spin[1]) * raw / np.sqrt(masses[:, None])).real
+        axis /= np.linalg.norm(axis)
+        weighted = momentum / np.sqrt(masses[:, None])
+        reflected, outcome, kinetic = method.resolve_hop(momentum, raw, [.1, .5], masses, initial_state=0)
+        self.assertEqual(outcome, "frustrated")
+        self.assertEqual(method.active_state, 0)
+        assert_allclose(reflected / np.sqrt(masses[:, None]), weighted - 2 * np.sum(weighted * axis) * axis,
+                        atol=1e-15, rtol=0)
+        assert_allclose(kinetic, .5 * np.sum(weighted * axis)**2, atol=1e-15, rtol=0)
+        assert_allclose(np.sum(reflected**2 / masses[:, None]), np.sum(weighted**2), atol=1e-15, rtol=0)
+        self.assertEqual(method.spin.tobytes(), (before * [1, 1, -1]).tobytes())
+        for settings in ({"frustrated_hop": "unknown"},
+                         {"frustrated_hop": "reverse_momentum", "direction_mode": "principal_axis"}):
+            with self.assertRaises(ValueError):
+                MASH(spin, **settings)
+
+    def test_frustrated_equator_tie_leaves_the_coefficients_intact(self):
+        method = MASH([1., 0., 0.], frustrated_hop="reverse_momentum")
+        tie = np.full(2, 1 / np.sqrt(2), dtype=complex)
+        method.coefficients = tie.copy()
+        self.assertEqual(method.spin[2], 0.)
+        with self.assertRaisesRegex(ValueError, "exact spin equator tie"):
+            method.resolve_hop([[.2, 0., 0.]], [[1., 0., 0.]], [.5, .1], [2.], initial_state=1)
+        self.assertEqual(method.coefficients.tobytes(), tie.tobytes())
+
     def test_coherence_axis_and_hop_are_gauge_invariant(self):
         raw = np.array([[1. + 2j, -2. + 3j, 1j], [2., 1. + 4j, -3j]])
         masses = np.array([2., 3.])
@@ -381,6 +428,26 @@ class ReversibleHopTests(unittest.TestCase):
         for method, tolerance in ((None, 1e-4), (MASH([0, 0, 1.]), 0.), (MASH([0, 0, 1.]), 1.), (MASH([0, 0, 1.]), np.nan)):
             with self.assertRaises(ValueError):
                 Trajectory(TullyExecution(0.), nuclei, method=method, nac=self.axis, hop_tolerance=tolerance)
+
+    def test_frustrated_momentum_reversal_continues_on_the_incident_surface(self):
+        class GappedRotation(RotatingExecution):
+            @staticmethod
+            def adiabatic(x):
+                _, forces, basis = RotatingExecution.adiabatic(x)
+                return np.array([.1, 1.]), forces, basis
+
+        nuclei = NuclearState([[0., 0., 0.]], [[1., 0., 0.]], [1.])
+        method = MASH([0., 0., -1.], frustrated_hop="reverse_momentum")
+        run = Trajectory(GappedRotation(0.), nuclei, method=method, nac=self.axis, hop_tolerance=1e-8)
+        frame = run.step(1.2)
+        event, = run.hop_events
+        self.assertEqual(event[2:5], (0, 1, "frustrated"))
+        self.assertTrue(0 < event[1] < frame["time"])
+        self.assertEqual(frame["active_state"], 0)
+        assert_allclose(frame["momenta"], -nuclei.momenta, atol=1e-14, rtol=0)
+        assert_allclose(frame["positions"], [[2 * event[1] - 1.2, 0., 0.]], atol=1e-14, rtol=0)
+        self.assertAlmostEqual(frame["kinetic_energy"], nuclei.kinetic_energy, places=14)
+        self.assertAlmostEqual(frame["total_energy"], .1 + nuclei.kinetic_energy, places=14)
 
     def test_two_crossings_with_equal_endpoint_hemispheres(self):
         nuclei = NuclearState([[0, 0, 0]], [[1, 0, 0]], [1.])

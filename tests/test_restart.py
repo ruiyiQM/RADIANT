@@ -20,18 +20,21 @@ from radiant.restart import load_checkpoint, save_checkpoint
 from test_pyscf import mean_field
 
 
-def make_run(mf, *, pair=True, nac=None, direction_mode="coherence"):
+def make_run(mf, *, pair=True, nac=None, direction_mode="coherence", energy_shift=0.,
+             anderson_regularization=1e-10, frustrated_hop="spin_flip", coupling="overlap"):
     provider = PySCFProvider(mf)
     states = [provider.initial_state()]
     if pair:
         states.append(OrbitalState((mf.mo_coeff[:, :2],), ([1., 1.],)))
     execution = LocalExecution([deepcopy(provider) for _ in states], states,
-                               options=CNOptions(tolerance=1e-11, max_iterations=120))
+                               options=CNOptions(tolerance=1e-11, max_iterations=120, energy_shift=energy_shift,
+                                                 anderson_regularization=anderson_regularization))
     momentum = np.zeros_like(provider.positions)
     momentum[-1, 2] = .5
     nuclei = NuclearState(provider.positions, momentum, [1836., 1836.])
-    method = MASH([.6, 0., .8], direction_mode=direction_mode) if pair else None
-    return Trajectory(execution, nuclei, method=method, nac=nac, hop_tolerance=1e-4 if pair else None)
+    method = MASH([.6, 0., .8], direction_mode=direction_mode, frustrated_hop=frustrated_hop) if pair else None
+    return Trajectory(execution, nuclei, method=method, nac=nac, hop_tolerance=1e-4 if pair else None,
+                      coupling=coupling)
 
 
 class RestartTests(unittest.TestCase):
@@ -44,6 +47,7 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(left.initial_time, right.initial_time)
         self.assertEqual(left.nuclear_dt, right.nuclear_dt)
         self.assertEqual(len(left.frames), len(right.frames))
+        self.assertEqual(left.coupling, right.coupling)
         self.assertEqual(left.hop_tolerance, right.hop_tolerance)
         self.assertEqual(left.execution.options, right.execution.options)
         self.assertEqual(left.execution.alphas, right.execution.alphas)
@@ -56,6 +60,7 @@ class RestartTests(unittest.TestCase):
             assert_allclose(a.density(), b.density(), atol=2e-12, rtol=0)
         if left.method is not None:
             self.assertEqual(left.method.direction_mode, right.method.direction_mode)
+            self.assertEqual(left.method.frustrated_hop, right.method.frustrated_hop)
             assert_allclose(left.method.coefficients, right.method.coefficients, atol=2e-12, rtol=0)
             for a, b in zip(left.execution.gauge, right.execution.gauge):
                 for ca, cb in zip(a.coefficients, b.coefficients):
@@ -90,6 +95,57 @@ class RestartTests(unittest.TestCase):
                             assert_allclose(lc, sc, atol=0, rtol=0)
                     resumed.run(2, .02)
                     self.compare(full, resumed)
+
+    def test_geometric_checkpoint_resumes_with_the_same_raw_overlap_and_spin(self):
+        original = make_run(self.fields[0], nac=ZVectorNAC(), coupling="geometric")
+        original.run(2, .02)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "geometric.npz"
+            save_checkpoint(original, path)
+            resumed = load_checkpoint(path, make_run(self.fields[0]).execution.providers)
+            self.compare(original, resumed)
+            original.run(2, .02)
+            resumed.run(2, .02)
+            self.compare(original, resumed)
+
+    def test_cn_options_and_momentum_policy_roundtrip_and_legacy_defaults(self):
+        mf = self.fields[0]
+        nac = PaperFD(options=CNOptions(energy_shift=-.2, anderson_regularization=1e-18))
+        run = make_run(mf, nac=nac, energy_shift=-.3, anderson_regularization=2e-18,
+                       frustrated_hop="reverse_momentum")
+        run.run(1, .02)
+        templates = make_run(mf).execution.providers
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "restart.npz"
+            save_checkpoint(run, path)
+            resumed = load_checkpoint(path, templates)
+            self.compare(run, resumed)
+            resumed.run(1, .02)
+            run.run(1, .02)
+            self.compare(run, resumed)
+
+            legacy = make_run(mf, nac=PaperFD(), direction_mode="principal_axis")
+            legacy.run(1, .02)
+            save_checkpoint(legacy, path)
+            with np.load(path, allow_pickle=False) as source:
+                arrays = dict(source)
+            metadata = json.loads(arrays["metadata"].item())
+            for options in (metadata["options"], metadata["nac"]["options"]["options"]):
+                del options["energy_shift"], options["anderson_regularization"]
+            del metadata["frustrated_hop"], metadata["direction_mode"], metadata["coupling"]
+            arrays["metadata"] = np.array(json.dumps(metadata))
+            np.savez(path, **arrays)
+            resumed = load_checkpoint(path, templates)
+            self.compare(legacy, resumed)
+            legacy.run(1, .02)
+            resumed.run(1, .02)
+            self.compare(legacy, resumed)
+
+            metadata["coupling"] = "geometric"
+            arrays["metadata"] = np.array(json.dumps(metadata))
+            np.savez(path, **arrays)
+            with self.assertRaisesRegex(ValueError, "requires analytic ZVectorNAC"):
+                load_checkpoint(path, templates)
 
     def test_empty_and_failed_step_checkpoints_keep_accepted_state(self):
         mf = self.fields[0]
