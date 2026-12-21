@@ -53,3 +53,7 @@ jobs:
         run: cmake -S . -B build -DPython3_EXECUTABLE="$(command -v python)"
       - name: Run CTest
         run: ctest --test-dir build --output-on-failure --no-tests=error -j1
+      - name: Test geometric coupling
+        run: |
+          python -m pip install pytest
+          python -m pytest -q tests/test_geometric_coupling.py
